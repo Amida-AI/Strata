@@ -72,6 +72,166 @@ __global__ void k_embed_q6k_norm(const uint8_t* __restrict__ W, const float* __r
     }
 }
 
+// Generic row dequant (Q8_0=8, BF16=30, F16=1, F32=0) + RMSNorm (one block per token, 256 threads)
+__global__ void k_embed_other_norm(int ggml_type, const uint8_t* __restrict__ W, const float* __restrict__ norm_w,
+                                   const int32_t* __restrict__ ids, float* __restrict__ out,
+                                   int H, float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int id = ids[t];
+    float* y = out + (size_t)t * H;
+    float ss = 0.0f;
+
+    if (ggml_type == 8) {
+        const uint8_t* row = W + (size_t)id * (H / 32) * 34;
+        for (int i = tid; i < H; i += 256) {
+            const uint8_t* b = row + (i >> 5) * 34;
+            const float d = __half2float(*reinterpret_cast<const half*>(b));
+            const int q = (int)reinterpret_cast<const int8_t*>(b + 2)[i & 31];
+            const float v = d * (float)q;
+            y[i] = v;
+            ss += v * v;
+        }
+    } else if (ggml_type == 30) {
+        const uint16_t* row = reinterpret_cast<const uint16_t*>(W) + (size_t)id * H;
+        for (int i = tid; i < H; i += 256) {
+            const float v = __uint_as_float((uint32_t)row[i] << 16);
+            y[i] = v;
+            ss += v * v;
+        }
+    } else if (ggml_type == 1) {
+        const half* row = reinterpret_cast<const half*>(W) + (size_t)id * H;
+        for (int i = tid; i < H; i += 256) {
+            const float v = __half2float(row[i]);
+            y[i] = v;
+            ss += v * v;
+        }
+    } else {
+        const float* row = reinterpret_cast<const float*>(W) + (size_t)id * H;
+        for (int i = tid; i < H; i += 256) {
+            const float v = row[i];
+            y[i] = v;
+            ss += v * v;
+        }
+    }
+
+    __shared__ float sm[8];
+    for (int o = 16; o >= 1; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((tid & 31) == 0) sm[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float v = sm[tid];
+        for (int o = 4; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffu, v, o);
+        sm[0] = rsqrtf(v / (float)H + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int i = tid; i < H; i += 256) {
+        y[i] = y[i] * inv * norm_w[i];
+    }
+}
+
+// Warp-per-row dense GEMV for BF16 (30), F16 (1), and F32 (0): Grid (n_out, n_tok), Block 32.
+__global__ void __launch_bounds__(32) k_dense_gemv(int ggml_type, const void* __restrict__ W,
+                                                   const float* __restrict__ x, float* __restrict__ y,
+                                                   int n_in, int n_out) {
+    const int r = blockIdx.x;
+    const int t = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    if (r >= n_out) return;
+    const float* xt = x + (size_t)t * n_in;
+    float acc = 0.0f;
+    if (ggml_type == 30) {
+        const uint16_t* wr = reinterpret_cast<const uint16_t*>(W) + (size_t)r * n_in;
+        for (int i = lane; i < n_in; i += 32) {
+            acc = fmaf(__uint_as_float((uint32_t)wr[i] << 16), xt[i], acc);
+        }
+    } else if (ggml_type == 1) {
+        const half* wr = reinterpret_cast<const half*>(W) + (size_t)r * n_in;
+        for (int i = lane; i < n_in; i += 32) {
+            acc = fmaf(__half2float(wr[i]), xt[i], acc);
+        }
+    } else {
+        const float* wr = reinterpret_cast<const float*>(W) + (size_t)r * n_in;
+        for (int i = lane; i < n_in; i += 32) {
+            acc = fmaf(wr[i], xt[i], acc);
+        }
+    }
+    for (int o = 16; o >= 1; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[(size_t)t * n_out + r] = acc;
+}
+
+// Loop controller helper 1: concat([unit_rms(cur), unit_rms(msg)]) -> cat_out [n_tok, 2*H]
+__global__ void k_concat_unit_rms(const float* __restrict__ cur, const float* __restrict__ msg,
+                                  float* __restrict__ cat_out, int H, float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* ct = cur + (size_t)t * H;
+    const float* mt = msg + (size_t)t * H;
+    float sc = 0.0f, sm_v = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        const float cv = ct[i], mv = mt[i];
+        sc += cv * cv;
+        sm_v += mv * mv;
+    }
+    __shared__ float s0[8], s1[8];
+    for (int o = 16; o >= 1; o >>= 1) {
+        sc += __shfl_xor_sync(0xffffffffu, sc, o);
+        sm_v += __shfl_xor_sync(0xffffffffu, sm_v, o);
+    }
+    if ((tid & 31) == 0) { s0[tid >> 5] = sc; s1[tid >> 5] = sm_v; }
+    __syncthreads();
+    if (tid < 8) {
+        float v0 = s0[tid], v1 = s1[tid];
+        for (int o = 4; o >= 1; o >>= 1) {
+            v0 += __shfl_xor_sync(0xffu, v0, o);
+            v1 += __shfl_xor_sync(0xffu, v1, o);
+        }
+        s0[0] = rsqrtf(v0 / (float)H + eps);
+        s1[0] = rsqrtf(v1 / (float)H + eps);
+    }
+    __syncthreads();
+    const float ic = s0[0], im = s1[0];
+    float* dst = cat_out + (size_t)t * (2 * H);
+    for (int i = tid; i < H; i += 256) {
+        dst[i] = ct[i] * ic;
+        dst[H + i] = mt[i] * im;
+    }
+}
+
+// Loop controller helper 2: v = cur - tanh(fg)*cur + tanh(gn)*msg, then weighted RMSNorm -> out [n_tok, H]
+__global__ void k_ctrl_blend_rms(const float* __restrict__ cur, const float* __restrict__ msg,
+                                 const float* __restrict__ fg, const float* __restrict__ gn,
+                                 const float* __restrict__ norm_w, float* __restrict__ out,
+                                 int H, float eps) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const size_t off = (size_t)t * H;
+    float* yt = out + off;
+    float ss = 0.0f;
+    for (int i = tid; i < H; i += 256) {
+        const float c = cur[off + i];
+        const float m = msg[off + i];
+        const float v = c - tanhf(fg[off + i]) * c + tanhf(gn[off + i]) * m;
+        yt[i] = v;
+        ss += v * v;
+    }
+    __shared__ float sm[8];
+    for (int o = 16; o >= 1; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((tid & 31) == 0) sm[tid >> 5] = ss;
+    __syncthreads();
+    if (tid < 8) {
+        float v = sm[tid];
+        for (int o = 4; o >= 1; o >>= 1) v += __shfl_xor_sync(0xffu, v, o);
+        sm[0] = rsqrtf(v / (float)H + eps);
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int i = tid; i < H; i += 256) {
+        yt[i] = yt[i] * inv * norm_w[i];
+    }
+}
+
 // Block attention residual + final weighted RMSNorm per query q in [0, nq).
 // Grid: (n_tok, nq), Block: 256.
 __global__ void k_attn_res_norm(const float* __restrict__ blocks, int block_stride, int n_blocks,
@@ -85,8 +245,8 @@ __global__ void k_attn_res_norm(const float* __restrict__ blocks, int block_stri
     const float* qry = queries + (size_t)q * H;
     const float* nw = (q == 0) ? nw0 : (q == 1 ? nw1 : nw2);
 
-    __shared__ float s_inv[16];
-    __shared__ float s_w[16];
+    __shared__ float s_inv[32];
+    __shared__ float s_w[32];
     __shared__ float sm[8];
 
     const float inv_sqrt_h = rsqrtf((float)H);
@@ -420,6 +580,27 @@ __global__ void __launch_bounds__(32) k_tq_rot_f32_q8(const float* __restrict__ 
     tq_q16_write(a1, lane, xq, xsc, xzs, off + b * 64 + 32, sc_base, 1);
 }
 
+__global__ void __launch_bounds__(32) k_tq_rot_f32_col_q8(const float* __restrict__ x, const int32_t* __restrict__ pick,
+                                                          const TqExpertTable tab, int32_t* __restrict__ xq,
+                                                          float* __restrict__ xsc, int32_t* __restrict__ xzs, int topk) {
+    const int b = blockIdx.x, p = blockIdx.y, lane = threadIdx.x & 31;
+    const int e = pick[p];
+    const int row = p / topk;
+    const size_t in_off = (size_t)row * tab.H;
+    float a0 = x[in_off + b * 64 + lane] * tab.sign_in[b * 64 + lane];
+    float a1 = x[in_off + b * 64 + 32 + lane] * tab.sign_in[b * 64 + 32 + lane];
+    tq_fwht64(a0, a1, lane);
+    if (tab.col_gu && tab.col_gu[e]) {
+        const half* ce = tab.col_gu[e] + b * 64;
+        a0 *= __half2float(ce[lane]);
+        a1 *= __half2float(ce[32 + lane]);
+    }
+    const size_t out_off = (size_t)p * tab.H;
+    const size_t sc_base = (size_t)p * (tab.H >> 4) + (size_t)b * 4;
+    tq_q16_write(a0, lane, xq, xsc, xzs, out_off + b * 64, sc_base, 0);
+    tq_q16_write(a1, lane, xq, xsc, xzs, out_off + b * 64 + 32, sc_base, 1);
+}
+
 __global__ void __launch_bounds__(32) k_tq_rot_act_q8(const float* __restrict__ act, const int32_t* __restrict__ pick,
                                                       const TqExpertTable tab, int32_t* __restrict__ aq,
                                                       float* __restrict__ asc, int32_t* __restrict__ azs) {
@@ -431,6 +612,11 @@ __global__ void __launch_bounds__(32) k_tq_rot_act_q8(const float* __restrict__ 
     float a0 = act[off + b * 64 + lane] * sgn[b * 64 + lane];
     float a1 = act[off + b * 64 + 32 + lane] * sgn[b * 64 + 32 + lane];
     tq_fwht64(a0, a1, lane);
+    if (tab.col_dn && tab.col_dn[e]) {
+        const half* ce = tab.col_dn[e] + b * 64;
+        a0 *= __half2float(ce[lane]);
+        a1 *= __half2float(ce[32 + lane]);
+    }
     const size_t sc_base = (size_t)p * (tab.max_d_ff >> 4) + (size_t)b * 4;
     tq_q16_write(a0, lane, aq, asc, azs, off + b * 64, sc_base, 0);
     tq_q16_write(a1, lane, aq, asc, azs, off + b * 64 + 32, sc_base, 1);
@@ -531,9 +717,10 @@ __global__ void __launch_bounds__(128) k_tq_gu_cached(const TqExpertTable tab, c
     const int nc = tab.H >> 4;
     const int L = (((nc + KS - 1) / KS) + 3) & ~3;
     const int jb = min(nc, part * L), je = min(nc, jb + L);
-    const int32_t* xq_row = xq + (size_t)t * tab.H;
-    const float* xsc_row = xsc + (size_t)t * nc;
-    const int32_t* xzs_row = xzs + (size_t)t * nc;
+    const int x_idx = tab.has_col ? p : t;
+    const int32_t* xq_row = xq + (size_t)x_idx * tab.H;
+    const float* xsc_row = xsc + (size_t)x_idx * nc;
+    const int32_t* xzs_row = xzs + (size_t)x_idx * nc;
 
     float acc[16];
     tq_strip_q8(tab.w_gate[e] + (size_t)strip * nc * TB, xq_row, xsc_row, xzs_row, sm[warp], jb, je, kb, lane, acc);
@@ -564,7 +751,7 @@ __global__ void __launch_bounds__(128) k_tq_down_cached(const TqExpertTable tab,
     const int p = blockIdx.y, e = pick[p];
     if (strip * 16 >= tab.H) return;
 
-    const int d_ff = tab.d_ff[e], kb = tab.kb[e], TB = (kb == 1) ? 34 : 66;
+    const int d_ff = tab.d_ff[e], kb = tab.kb_dn ? tab.kb_dn[e] : tab.kb[e], TB = (kb == 1) ? 34 : 66;
     const int nc = d_ff >> 4;
     const int L = (((nc + KS - 1) / KS) + 3) & ~3;
     const int jb = min(nc, part * L), je = min(nc, jb + L);
@@ -682,11 +869,11 @@ __global__ void __launch_bounds__(128) k_tq_gu_grouped(const TqExpertTable tab,
         if (threadIdx.x < cnt * 16) {
             const int m = threadIdx.x >> 4;
             const int c = threadIdx.x & 15;
-            const int tok = tl.pair_idx[m] / topk;
-            sm_x[m][c] = __ldg(xq + (size_t)tok * tab.H + j * 16 + c);
+            const int x_idx = tab.has_col ? tl.pair_idx[m] : (tl.pair_idx[m] / topk);
+            sm_x[m][c] = __ldg(xq + (size_t)x_idx * tab.H + j * 16 + c);
             if (c == 0) {
-                sm_sc[m] = __ldg(xsc + (size_t)tok * nc + j);
-                sm_z5[m] = 510 * __ldg(xzs + (size_t)tok * nc + j);
+                sm_sc[m] = __ldg(xsc + (size_t)x_idx * nc + j);
+                sm_z5[m] = 510 * __ldg(xzs + (size_t)x_idx * nc + j);
             }
         }
         // Load 34B/66B gate & up tiles for each active strip (16 threads per strip)
@@ -782,7 +969,7 @@ __global__ void __launch_bounds__(128) k_tq_down_grouped(const TqExpertTable tab
     const bool valid_row = (row < tab.H);
 
     const int d_ff = tab.d_ff[e];
-    const int kb = tab.kb[e];
+    const int kb = tab.kb_dn ? tab.kb_dn[e] : tab.kb[e];
     const int TB = (kb == 1) ? 34 : 66;
     const int nc = d_ff >> 4;
     const int max_nc = tab.max_d_ff >> 4;
@@ -861,9 +1048,37 @@ static int* g_n_tiles = nullptr;
 
 }  // namespace
 
+void embed_any_norm(int ggml_type, const void* tok_embd, const float* embd_norm, const int32_t* ids,
+                    float* out, int H, int n_tok, float eps, cudaStream_t s) {
+    if (ggml_type == 14) {
+        k_embed_q6k_norm<<<n_tok, 256, 0, s>>>(reinterpret_cast<const uint8_t*>(tok_embd), embd_norm, ids, out, H, eps);
+    } else {
+        k_embed_other_norm<<<n_tok, 256, 0, s>>>(ggml_type, reinterpret_cast<const uint8_t*>(tok_embd), embd_norm, ids, out, H, eps);
+    }
+}
+
 void embed_q6k_norm(const void* tok_embd_q6k, const float* embd_norm, const int32_t* ids,
                     float* out, int H, int n_tok, float eps, cudaStream_t s) {
-    k_embed_q6k_norm<<<n_tok, 256, 0, s>>>(reinterpret_cast<const uint8_t*>(tok_embd_q6k), embd_norm, ids, out, H, eps);
+    embed_any_norm(14, tok_embd_q6k, embd_norm, ids, out, H, n_tok, eps, s);
+}
+
+void dense_gemv(int ggml_type, const void* weights, const float* x, float* y,
+                int n_in, int n_out, int n_tok, cudaStream_t s) {
+    k_dense_gemv<<<dim3(n_out, n_tok), 32, 0, s>>>(ggml_type, weights, x, y, n_in, n_out);
+}
+
+void loop_gate_norm(const float* cur, const float* msg,
+                    int down_type, const void* w_down,
+                    int fg_type, const void* w_forget,
+                    int gn_type, const void* w_gain,
+                    const float* norm_w,
+                    float* cat_scratch, float* g_scratch, float* fg_scratch, float* gn_scratch,
+                    float* out, int H, int rank, int n_tok, float eps, cudaStream_t s) {
+    k_concat_unit_rms<<<n_tok, 256, 0, s>>>(cur, msg, cat_scratch, H, eps);
+    k_dense_gemv<<<dim3(rank, n_tok), 32, 0, s>>>(down_type, w_down, cat_scratch, g_scratch, 2 * H, rank);
+    k_dense_gemv<<<dim3(H, n_tok), 32, 0, s>>>(fg_type, w_forget, g_scratch, fg_scratch, rank, H);
+    k_dense_gemv<<<dim3(H, n_tok), 32, 0, s>>>(gn_type, w_gain, g_scratch, gn_scratch, rank, H);
+    k_ctrl_blend_rms<<<n_tok, 256, 0, s>>>(cur, msg, fg_scratch, gn_scratch, norm_w, out, H, eps);
 }
 
 void attn_res_norm(const float* blocks, int block_stride_floats, int n_blocks, const float* cur,
@@ -911,7 +1126,11 @@ void tq_moe_cached(const TqExpertTable& tab, const float* x, const int32_t* pick
                    float* y_pairs, float* moe_out,
                    int n_tok, int topk, cudaStream_t s) {
     const int pairs = n_tok * topk;
-    k_tq_rot_f32_q8<<<dim3(tab.H / 64, n_tok), 32, 0, s>>>(x, tab.sign_in, xq, xsc, xzs, tab.H);
+    if (tab.has_col) {
+        k_tq_rot_f32_col_q8<<<dim3(tab.H / 64, pairs), 32, 0, s>>>(x, pick, tab, xq, xsc, xzs, topk);
+    } else {
+        k_tq_rot_f32_q8<<<dim3(tab.H / 64, n_tok), 32, 0, s>>>(x, tab.sign_in, xq, xsc, xzs, tab.H);
+    }
     if (false && n_tok >= 4 && pairs <= 256) {
         if (!g_exp_tiles) {
             cudaMalloc(&g_exp_tiles, 256 * sizeof(ExpTile));

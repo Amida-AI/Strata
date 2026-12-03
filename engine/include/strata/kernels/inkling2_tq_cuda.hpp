@@ -4,7 +4,8 @@
 
 namespace strata::ink2 {
 
-// Per-layer device pointer table for mixed k=1 / k=2 TQ experts with per-expert VRAM / mapped-host residency!
+// Per-layer device pointer table for mixed k=1 / k=2 TQ experts with per-expert VRAM / mapped-host residency
+// and optional per-expert rotated column scales (.tq_col)!
 struct TqExpertTable {
     const uint8_t* const* w_gate;     // [n_kept] device or mapped-host ptrs
     const uint8_t* const* w_up;       // [n_kept]
@@ -13,18 +14,36 @@ struct TqExpertTable {
     const half* const*    gain_up;    // [n_kept]
     const half* const*    gain_down;  // [n_kept]
     const float* const*   sign_ff;    // [n_kept]
+    const half* const*    col_gu;     // [n_kept] optional [H] F16 (nullptr when absent)
+    const half* const*    col_dn;     // [n_kept] optional [d_ff] F16 (nullptr when absent)
     const int32_t*        d_ff;       // [n_kept]
-    const int32_t*        kb;         // [n_kept] (1 or 2)
+    const int32_t*        kb;         // [n_kept] gate/up k_bits (1 or 2)
+    const int32_t*        kb_dn;      // [n_kept] down k_bits (1 or 2; nullptr => same as kb)
     const float*          sign_in;    // [H]
     int32_t               n_kept;
     int32_t               H;
     int32_t               max_d_ff;
+    int32_t               has_col;    // 1 when col_gu/col_dn present
     float                 gate_cap;
     float                 up_cap;
 };
 
+void embed_any_norm(int ggml_type, const void* tok_embd, const float* embd_norm, const int32_t* ids,
+                    float* out, int H, int n_tok, float eps, cudaStream_t s);
+
 void embed_q6k_norm(const void* tok_embd_q6k, const float* embd_norm, const int32_t* ids,
                     float* out, int H, int n_tok, float eps, cudaStream_t s);
+
+void dense_gemv(int ggml_type, const void* weights, const float* x, float* y,
+                int n_in, int n_out, int n_tok, cudaStream_t s);
+
+void loop_gate_norm(const float* cur, const float* msg,
+                    int down_type, const void* w_down,
+                    int fg_type, const void* w_forget,
+                    int gn_type, const void* w_gain,
+                    const float* norm_w,
+                    float* cat_scratch, float* g_scratch, float* fg_scratch, float* gn_scratch,
+                    float* out, int H, int rank, int n_tok, float eps, cudaStream_t s);
 
 void attn_res_norm(const float* blocks, int block_stride_floats, int n_blocks, const float* cur,
                    const float* queries, const float* const* norm_w, int nq,

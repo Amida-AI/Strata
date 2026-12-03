@@ -1,5 +1,6 @@
-// Strata CUDA Inkling-2-Small TQ (mixed k=1/k=2 trellis) engine with Dynamic VRAM ExpertCache + CLOCK + Pinned Host Spill.
-// Built on Strata's native Q6_K MMVQ (5.57 GiB non-expert VRAM!) + STRP v1 expert-profile.bin residency planner.
+// Strata CUDA Inkling-2 & Inkling-2-Loop TQ (mixed k=1/k=2 trellis + optional .tq_col) engine
+// with Dynamic VRAM ExpertCache + CLOCK + Pinned Host Spill.
+// Supports both standard inkling2 (594B TQ1T/TQ2T) and looped inkling2_loop (26B TQ1T/TQ2T, 594B-Looped).
 #include "strata/kernels/inkling2_tq_cuda.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -11,7 +12,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <random>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +22,7 @@
 #include <fstream>
 #include <map>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -37,7 +38,7 @@
 
 namespace {
 
-// ---- Minimal zero-copy mmap multi-shard GGUF v3 reader ----
+// ---- Minimal zero-copy mmap multi-shard GGUF v3 reader with dynamic KV support ----
 struct GgufTensor {
     std::string name;
     uint32_t rank = 0;
@@ -49,12 +50,19 @@ struct GgufTensor {
 
 static size_t ggml_type_bytes(uint32_t t, uint64_t ne0, uint64_t total) {
     switch (t) {
-        case 0: return total * 4;           // F32
-        case 1: return total * 2;           // F16
-        case 30: return total * 2;          // BF16
-        case 24: return total * 1;          // I8 (TQ bytes)
-        case 8: return (total / 32) * 34;   // Q8_0
-        case 14: return (total / 256) * 210;// Q6_K
+        case 0: return total * 4;            // F32
+        case 1: return total * 2;            // F16
+        case 30: return total * 2;           // BF16
+        case 24: return total * 1;           // I8 (TQ bytes)
+        case 2: return (total / 32) * 18;    // Q4_0
+        case 6: return (total / 32) * 22;    // Q5_0
+        case 8: return (total / 32) * 34;    // Q8_0
+        case 11: return (total / 256) * 110; // Q3_K
+        case 12: return (total / 256) * 144; // Q4_K
+        case 13: return (total / 256) * 176; // Q5_K
+        case 14: return (total / 256) * 210; // Q6_K
+        case 20: return (total / 32) * 18;   // IQ4_NL
+        case 23: return (total / 256) * 136; // IQ4_XS
         default:
             fprintf(stderr, "Unsupported ggml type %u (ne0=%llu)\n", t, (unsigned long long)ne0);
             std::exit(1);
@@ -70,6 +78,10 @@ struct MmapShard {
 struct GgufModel {
     std::vector<MmapShard> shards;
     std::unordered_map<std::string, GgufTensor> tensors;
+    std::unordered_map<std::string, int64_t> kv_i64;
+    std::unordered_map<std::string, double> kv_f64;
+    std::unordered_map<std::string, std::string> kv_str;
+    std::unordered_map<std::string, std::vector<int64_t>> kv_arr_i64;
     std::vector<std::string> vocab;
     int32_t eos_id = 200006;
 
@@ -89,30 +101,79 @@ struct GgufModel {
         return s;
     }
 
-    void skip_val(const uint8_t*& p, uint32_t t, const std::string* key = nullptr) {
+    static bool read_scalar_i64(const uint8_t*& p, uint32_t t, int64_t& out_i, double& out_f) {
         switch (t) {
-            case 0: case 1: case 7: p += 1; break;
-            case 2: case 3: p += 2; break;
-            case 4: case 5: case 6: {
-                uint32_t v = rd32(p);
-                if (key && *key == "tokenizer.ggml.eos_token_id") eos_id = (int32_t)v;
-                break;
-            }
-            case 10: case 11: case 12: p += 8; break;
-            case 8: { uint64_t n = rd64(p); p += n; break; }
-            case 9: {
-                uint32_t et = rd32(p);
-                uint64_t ln = rd64(p);
-                if (key && *key == "tokenizer.ggml.tokens" && et == 8 && vocab.empty()) {
-                    vocab.reserve(ln);
-                    for (uint64_t i = 0; i < ln; ++i) vocab.push_back(rdstr(p));
-                } else {
-                    for (uint64_t i = 0; i < ln; ++i) skip_val(p, et, nullptr);
-                }
-                break;
-            }
-            default: fprintf(stderr, "Unknown GGUF kv type %u\n", t); std::exit(1);
+            case 0: { uint8_t v = *p++; out_i = v; out_f = v; return true; }
+            case 1: { int8_t v = (int8_t)*p++; out_i = v; out_f = v; return true; }
+            case 2: { uint16_t v; memcpy(&v, p, 2); p += 2; out_i = v; out_f = v; return true; }
+            case 3: { int16_t v; memcpy(&v, p, 2); p += 2; out_i = v; out_f = v; return true; }
+            case 4: { uint32_t v = rd32(p); out_i = v; out_f = v; return true; }
+            case 5: { int32_t v = (int32_t)rd32(p); out_i = v; out_f = v; return true; }
+            case 6: { float v; memcpy(&v, p, 4); p += 4; out_i = (int64_t)v; out_f = v; return true; }
+            case 7: { uint8_t v = *p++; out_i = v ? 1 : 0; out_f = v ? 1.0 : 0.0; return true; }
+            case 10: { uint64_t v = rd64(p); out_i = (int64_t)v; out_f = (double)v; return true; }
+            case 11: { int64_t v = (int64_t)rd64(p); out_i = v; out_f = (double)v; return true; }
+            case 12: { double v; memcpy(&v, p, 8); p += 8; out_i = (int64_t)v; out_f = v; return true; }
+            default: return false;
         }
+    }
+
+    void read_or_skip_val(const uint8_t*& p, uint32_t t, const std::string* key = nullptr) {
+        int64_t vi = 0;
+        double vf = 0.0;
+        if (read_scalar_i64(p, t, vi, vf)) {
+            if (key) {
+                kv_i64[*key] = vi;
+                kv_f64[*key] = vf;
+                if (*key == "tokenizer.ggml.eos_token_id") eos_id = (int32_t)vi;
+            }
+            return;
+        }
+        if (t == 8) {
+            std::string s = rdstr(p);
+            if (key && key->rfind("tokenizer.", 0) != 0) kv_str[*key] = std::move(s);
+            return;
+        }
+        if (t == 9) {
+            uint32_t et = rd32(p);
+            uint64_t ln = rd64(p);
+            if (key && *key == "tokenizer.ggml.tokens" && et == 8 && vocab.empty()) {
+                vocab.reserve(ln);
+                for (uint64_t i = 0; i < ln; ++i) vocab.push_back(rdstr(p));
+            } else if (key && key->rfind("tokenizer.", 0) != 0 && ln <= 512 &&
+                       (et <= 7 || et == 10 || et == 11)) {
+                std::vector<int64_t> arr;
+                arr.reserve(ln);
+                for (uint64_t i = 0; i < ln; ++i) {
+                    int64_t ai = 0; double af = 0.0;
+                    read_scalar_i64(p, et, ai, af);
+                    arr.push_back(ai);
+                }
+                if (!arr.empty()) {
+                    kv_i64[*key] = arr[0];
+                    kv_f64[*key] = (double)arr[0];
+                }
+                kv_arr_i64[*key] = std::move(arr);
+            } else {
+                for (uint64_t i = 0; i < ln; ++i) read_or_skip_val(p, et, nullptr);
+            }
+            return;
+        }
+        fprintf(stderr, "Unknown GGUF kv type %u\n", t);
+        std::exit(1);
+    }
+
+    int get_int(const std::string& k, int def_val) const {
+        auto it = kv_i64.find(k);
+        return it == kv_i64.end() ? def_val : (int)it->second;
+    }
+    float get_f32(const std::string& k, float def_val) const {
+        auto it = kv_f64.find(k);
+        return it == kv_f64.end() ? def_val : (float)it->second;
+    }
+    std::string get_str(const std::string& k, const std::string& def_val) const {
+        auto it = kv_str.find(k);
+        return it == kv_str.end() ? def_val : it->second;
     }
 
     void open_file(const std::string& path) {
@@ -135,7 +196,7 @@ struct GgufModel {
             std::string k = rdstr(p);
             uint32_t t = rd32(p);
             if (k == "general.alignment" && t == 4) { align = rd32(p); }
-            else skip_val(p, t, &k);
+            else read_or_skip_val(p, t, &k);
         }
         struct RawT { GgufTensor t; uint64_t off; };
         std::vector<RawT> tmp(nt);
@@ -167,6 +228,7 @@ struct GgufModel {
                 std::string nm = ent->d_name;
                 if (nm.size() > 5 && nm.substr(nm.size() - 5) == ".gguf" &&
                     nm.find("mmproj") == std::string::npos && nm.find("DSpark") == std::string::npos &&
+                    nm.find("dspark") == std::string::npos && nm.find("dflash") == std::string::npos &&
                     nm.find("draft") == std::string::npos) {
                     files.push_back(path + "/" + nm);
                 }
@@ -223,12 +285,63 @@ struct DevMat {
     int n_in = 0, n_out = 0;
 };
 
+static inline bool is_dense_type(int t) {
+    return t == 0 || t == 1 || t == 30;
+}
+
+static float host_f16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1fu;
+    uint32_t mant = h & 0x3ffu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant != 0) {
+            exp = 1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; --exp; }
+            mant &= 0x3ffu;
+            bits = sign | ((exp + 112) << 23) | (mant << 13);
+        } else {
+            bits = sign;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
 static void* gpu_upload(const void* src, size_t bytes, size_t& vram_acc) {
     void* d = nullptr;
     CUDA_CHECK(cudaMalloc(&d, bytes));
     CUDA_CHECK(cudaMemcpy(d, src, bytes, cudaMemcpyHostToDevice));
     vram_acc += bytes;
     return d;
+}
+
+static float* upload_f32_any(const GgufTensor& t, size_t& vram_acc) {
+    uint64_t total = 1;
+    for (uint32_t d = 0; d < t.rank; ++d) total *= t.ne[d];
+    if (t.type == 0) {
+        return (float*)gpu_upload(t.data, (size_t)total * 4, vram_acc);
+    }
+    std::vector<float> tmp((size_t)total);
+    if (t.type == 30) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(t.data);
+        for (size_t i = 0; i < (size_t)total; ++i) {
+            uint32_t u = (uint32_t)s[i] << 16;
+            memcpy(&tmp[i], &u, 4);
+        }
+    } else if (t.type == 1) {
+        const uint16_t* s = reinterpret_cast<const uint16_t*>(t.data);
+        for (size_t i = 0; i < (size_t)total; ++i) tmp[i] = host_f16_to_f32(s[i]);
+    } else {
+        fprintf(stderr, "Expected F32/BF16/F16 tensor for %s, got type=%u\n", t.name.c_str(), t.type);
+        std::exit(1);
+    }
+    return (float*)gpu_upload(tmp.data(), tmp.size() * 4, vram_acc);
 }
 
 static DevMat upload_mat(const GgufTensor& t, size_t& vram_acc) {
@@ -243,18 +356,16 @@ static DevMat upload_mat(const GgufTensor& t, size_t& vram_acc) {
 // ---- Dynamic VRAM ExpertCache with CLOCK Promotion + Mapped Pinned Host Spill ----
 struct ExpHostRecord {
     int layer = 0, e = 0;
-    int d_ff = 0, kb = 2;
+    int d_ff = 0, kb = 2, kb_dn = 2;
     size_t gu_bytes = 0, dn_bytes = 0, total_bytes = 0;
-    // Mapped pinned host pointers (for cold experts, or backup for CLOCK)
     uint8_t* h_gate = nullptr;
     uint8_t* h_up = nullptr;
     uint8_t* h_down = nullptr;
-    // Device pointers currently active in the layer's TqExpertTable
     const uint8_t* d_gate = nullptr;
     const uint8_t* d_up = nullptr;
     const uint8_t* d_down = nullptr;
     bool resident = false;
-    int clock_slot = -1; // >=0 if currently in dynamic CLOCK ring
+    int clock_slot = -1;
 };
 
 struct ClockSlot {
@@ -264,8 +375,13 @@ struct ClockSlot {
     bool ref_bit = false;
 };
 
+struct LoopCtrl {
+    DevMat down, forget, gain;
+};
+
 struct LayerWeights {
     bool global = false;
+    bool is_core = false;
     DevMat wq, wk, wv, wr, wgate, wsink, wo;
     DevMat k_conv_proj, v_conv_proj;
     float *q_clip = nullptr, *r_clip = nullptr, *rel_bias = nullptr;
@@ -273,10 +389,11 @@ struct LayerWeights {
     float *attn_norm[3] = {nullptr, nullptr, nullptr};
     float *attn_post_conv = nullptr, *ffn_post_conv = nullptr;
     float *ffn_norm = nullptr, *attn_res_q = nullptr, *ffn_res_q = nullptr;
+    float *loop_msg_q = nullptr; // [4, H]
+    LoopCtrl ctrl[4];            // 0=q, 1=k, 2=v, 3=ffn
     float *router_w = nullptr, *router_b = nullptr;
-    int n_kept = 0, max_d_ff = 0;
+    int n_kept = 0, max_d_ff = 0, has_col = 0;
 
-    // Device pointer tables for TQ experts (updated atomically on CLOCK promotion!)
     const uint8_t** d_w_gate = nullptr;
     const uint8_t** d_w_up = nullptr;
     const uint8_t** d_w_down = nullptr;
@@ -284,18 +401,21 @@ struct LayerWeights {
     const half**    d_gain_up = nullptr;
     const half**    d_gain_down = nullptr;
     const float**   d_sign_ff = nullptr;
+    const half**    d_col_gu = nullptr;
+    const half**    d_col_dn = nullptr;
     int32_t*        d_d_ff = nullptr;
     int32_t*        d_kb = nullptr;
+    int32_t*        d_kb_dn = nullptr;
 
-    strata::ink2::TqExpertTable tq_tab;
+    strata::ink2::TqExpertTable tq_tab{};
+};
 
-    // KV cache (FP16) & Conv states (FP32)
+struct VisitState {
     half *kc = nullptr, *vc = nullptr;
     float *st_k = nullptr, *st_v = nullptr, *st_attn = nullptr, *st_ffn = nullptr;
 };
 
 static std::string decode_gpt2_token(const std::string& tok) {
-    // Exact GPT-2 byte-level BPE inverse map -> clean UTF-8 (Japanese, English, code)!
     static std::unordered_map<uint32_t, uint8_t> u2b;
     if (u2b.empty()) {
         std::vector<int> bs;
@@ -309,7 +429,7 @@ static std::string decode_gpt2_token(const std::string& tok) {
         }
         for (size_t i = 0; i < bs.size(); ++i) u2b[(uint32_t)cs[i]] = (uint8_t)bs[i];
     }
-    if (tok.size() >= 4 && tok[0] == 60 && tok[1] == 124) return tok; // special token <|...|>
+    if (tok.size() >= 4 && tok[0] == 60 && tok[1] == 124) return tok;
     std::string out;
     for (size_t i = 0; i < tok.size();) {
         uint8_t c = (uint8_t)tok[i];
@@ -324,7 +444,6 @@ static std::string decode_gpt2_token(const std::string& tok) {
     }
     return out;
 }
-
 
 struct DryPenalty {
     float mult = 1.0f;
@@ -444,7 +563,7 @@ static int32_t sample_logits(std::vector<float>& logits, float temp, float top_p
 int main(int argc, char** argv) {
     std::string model_path;
     std::string profile_path;
-    double cache_gib = 0.0; // 0 = full GPU; auto = query cudaMemGetInfo
+    double cache_gib = 0.0;
     bool cache_auto = false;
     int clock_slots = 0;
     int max_ctx = 4096;
@@ -456,7 +575,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f, top_p = 0.95f;
     uint64_t seed = 1;
     bool empty_think = false;
-    std::vector<int32_t> prompt_ids = {200001, 200002, 200005}; // fallback
+    std::vector<int32_t> prompt_ids = {200001, 200002, 200005};
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -496,25 +615,61 @@ int main(int argc, char** argv) {
     GgufModel gm;
     gm.open_path(model_path);
 
-    const int NL = 48, H = 4608, NH = 48, NKV = 8, HD = 128, DREL = 16, EXTENT = 1024, WIN = 1024;
-    const int TOPK = 8, BLOCK = 6, VOCAB = 200058;
-    const float EPS = 1e-6f, QK_CLIP = 22.6274166f, REL_CLIP = 8.0f, ALPHA = 0.1f, FLOOR_POS = 128000.0f;
-    const float ROUTE_SCALE = 8.0f, GATE_CAP = 4.0f, UP_CAP = 25.0f, LOGIT_CAP = 30.0f;
+    const std::string arch = gm.get_str("general.architecture", "inkling2");
+    if (arch != "inkling2" && arch != "inkling2_loop") {
+        fprintf(stderr, "Unsupported architecture: %s (expected inkling2 or inkling2_loop)\n", arch.c_str());
+        return 1;
+    }
+    const int NL = gm.get_int(arch + ".block_count", 48);
+    const int H = gm.get_int(arch + ".embedding_length", 4608);
+    const int NH = gm.get_int(arch + ".attention.head_count", 48);
+    const int NKV = gm.get_int(arch + ".attention.head_count_kv", 8);
+    const int HD = gm.get_int(arch + ".attention.key_length", 128);
+    const int DREL = gm.get_int(arch + ".attention.relative_length", 16);
+    const int EXTENT = gm.get_int(arch + ".attention.relative_extent", 1024);
+    const int WIN = gm.get_int(arch + ".attention.sliding_window", 1024);
+    const int TOPK = gm.get_int(arch + ".expert_used_count", 8);
+    const int BLOCK = gm.get_int(arch + ".attn_res.block_size", 6);
+    const int VOCAB = gm.get_int(arch + ".vocab_size_unpadded", gm.vocab.empty() ? 200058 : (int)gm.vocab.size());
+    const float EPS = gm.get_f32(arch + ".attention.layer_norm_rms_epsilon", 1e-6f);
+    const float QK_CLIP = gm.get_f32(arch + ".attention.qk_clip", 22.6274166f);
+    const float REL_CLIP = gm.get_f32(arch + ".attention.relative_clip", 8.0f);
+    const float ALPHA = gm.get_f32(arch + ".attention.log_scale_alpha", 0.1f);
+    const float FLOOR_POS = gm.get_f32(arch + ".attention.log_scale_floor", 128000.0f);
+    const float ROUTE_SCALE = gm.get_f32(arch + ".expert_weights_scale", 8.0f);
+    const float GATE_CAP = gm.get_f32(arch + ".activation.situ_beta", 4.0f);
+    const float UP_CAP = gm.get_f32(arch + ".activation.situ_linear_beta", 25.0f);
+    const float LOGIT_CAP = gm.get_f32(arch + ".final_logit_softcapping", 30.0f);
+
+    const int loop_passes = gm.get_int(arch + ".loop.count", 1);
+    const int loop_start = (loop_passes > 1) ? gm.get_int(arch + ".loop.start", 0) : 0;
+    const int loop_end = (loop_passes > 1) ? gm.get_int(arch + ".loop.end", 0) : 0;
+    const int gate_rank = gm.get_int(arch + ".loop.gate_rank", 64);
+    const bool is_loop = (loop_passes > 1 && loop_end > loop_start);
+    const int core_blocks = is_loop ? ((loop_end - loop_start) / BLOCK) : 0;
+    const int bank_blocks = is_loop ? std::max(0, core_blocks - 1) : 0;
+    const int n_visits = is_loop ? (NL + (loop_end - loop_start) * (loop_passes - 1)) : NL;
+
+    printf("[strata-ink2] Arch=%s NL=%d H=%d NH=%d/%d HD=%d TOPK=%d BLOCK=%d floor=%.0f",
+           arch.c_str(), NL, H, NH, NKV, HD, TOPK, BLOCK, FLOOR_POS);
+    if (is_loop) {
+        printf(" | Loop=[%d..%d) x %d passes (%d visits, rank=%d)", loop_start, loop_end, loop_passes, n_visits, gate_rank);
+    }
+    printf("\n");
 
     size_t vram_nonexp = 0, vram_kv = 0, vram_exp = 0, vram_clock = 0, host_pinned = 0;
 
-    // Upload global non-expert tensors (Q6_K native -> ultra-low VRAM!)
     DevMat tok_embd = upload_mat(gm.req("token_embd.weight"), vram_nonexp);
     DevMat out_head = upload_mat(gm.req("output.weight"), vram_nonexp);
-    float* embd_norm = (float*)gpu_upload(gm.req("token_embd_norm.weight").data, H * 4, vram_nonexp);
-    float* out_norm = (float*)gpu_upload(gm.req("output_norm.weight").data, H * 4, vram_nonexp);
-    float* out_res_q = (float*)gpu_upload(gm.req("output_res_query.weight").data, H * 4, vram_nonexp);
+    float* embd_norm = upload_f32_any(gm.req("token_embd_norm.weight"), vram_nonexp);
+    float* out_norm = upload_f32_any(gm.req("output_norm.weight"), vram_nonexp);
+    float* out_res_q = upload_f32_any(gm.req("output_res_query.weight"), vram_nonexp);
 
     std::unordered_map<int, float*> d_signs;
     for (auto& kv : gm.tensors) {
         if (kv.first.rfind("tq.sign.", 0) == 0) {
             int k = std::stoi(kv.first.substr(8));
-            d_signs[k] = (float*)gpu_upload(kv.second.data, kv.second.nbytes, vram_nonexp);
+            d_signs[k] = upload_f32_any(kv.second, vram_nonexp);
         }
     }
     float* d_sign_in = d_signs.at(H);
@@ -524,14 +679,25 @@ int main(int argc, char** argv) {
     std::vector<std::vector<ExpHostRecord>> exp_meta(NL);
     std::vector<std::vector<const uint8_t*>> src_g(NL), src_u(NL), src_d(NL);
     const char* sfx[8] = {"", "_g1", "_g2", "_g3", "_g4", "_g5", "_g6", "_g7"};
+    const char* ctrl_names[4] = {"q", "k", "v", "ffn"};
+    auto swa_it = gm.kv_arr_i64.find(arch + ".attention.sliding_window_pattern");
 
     size_t total_exp_bytes_all = 0;
     int total_experts = 0;
+    int max_n_kept = 384;
+    int global_max_dff = 1152;
+    bool any_has_col = false;
 
     for (int l = 0; l < NL; ++l) {
         auto& L = layers[l];
-        L.global = ((l + 1) % 6 == 0);
-        auto name = [&](const char* tail) { return "blk." + std::to_string(l) + "." + tail; };
+        if (swa_it != gm.kv_arr_i64.end() && l < (int)swa_it->second.size()) {
+            L.global = (swa_it->second[l] == 0);
+        } else {
+            L.global = ((l + 1) % 6 == 0);
+        }
+        L.is_core = is_loop && (l >= loop_start && l < loop_end);
+        auto name = [&](const std::string& tail) { return "blk." + std::to_string(l) + "." + tail; };
+
         L.wq = upload_mat(gm.req(name("attn_q.weight")), vram_nonexp);
         L.wk = upload_mat(gm.req(name("attn_k.weight")), vram_nonexp);
         L.wv = upload_mat(gm.req(name("attn_v.weight")), vram_nonexp);
@@ -539,76 +705,84 @@ int main(int argc, char** argv) {
         L.wgate = upload_mat(gm.req(name("attn_gate.weight")), vram_nonexp);
         L.wsink = upload_mat(gm.req(name("attn_sink_proj.weight")), vram_nonexp);
         L.wo = upload_mat(gm.req(name("attn_output.weight")), vram_nonexp);
-        L.q_clip = (float*)gpu_upload(gm.req(name("attn_q_clip.weight")).data, gm.req(name("attn_q_clip.weight")).nbytes, vram_nonexp);
-        L.r_clip = (float*)gpu_upload(gm.req(name("attn_rel_clip.weight")).data, gm.req(name("attn_rel_clip.weight")).nbytes, vram_nonexp);
-        L.rel_bias = (float*)gpu_upload(gm.req(name("attn_rel_bias.weight")).data, gm.req(name("attn_rel_bias.weight")).nbytes, vram_nonexp);
-        L.k_conv = (float*)gpu_upload(gm.req(name("attn_k_conv.weight")).data, gm.req(name("attn_k_conv.weight")).nbytes, vram_nonexp);
-        L.v_conv = (float*)gpu_upload(gm.req(name("attn_v_conv.weight")).data, gm.req(name("attn_v_conv.weight")).nbytes, vram_nonexp);
+        L.q_clip = upload_f32_any(gm.req(name("attn_q_clip.weight")), vram_nonexp);
+        L.r_clip = upload_f32_any(gm.req(name("attn_rel_clip.weight")), vram_nonexp);
+        L.rel_bias = upload_f32_any(gm.req(name("attn_rel_bias.weight")), vram_nonexp);
+        L.k_conv = upload_f32_any(gm.req(name("attn_k_conv.weight")), vram_nonexp);
+        L.v_conv = upload_f32_any(gm.req(name("attn_v_conv.weight")), vram_nonexp);
         if (L.global) {
             L.k_conv_proj = upload_mat(gm.req(name("attn_k_conv_proj.weight")), vram_nonexp);
             L.v_conv_proj = upload_mat(gm.req(name("attn_v_conv_proj.weight")), vram_nonexp);
-            L.attn_norm[0] = (float*)gpu_upload(gm.req(name("attn_q_inp_norm.weight")).data, H * 4, vram_nonexp);
-            L.attn_norm[1] = (float*)gpu_upload(gm.req(name("attn_k_inp_norm.weight")).data, H * 4, vram_nonexp);
-            L.attn_norm[2] = (float*)gpu_upload(gm.req(name("attn_v_inp_norm.weight")).data, H * 4, vram_nonexp);
+            L.attn_norm[0] = upload_f32_any(gm.req(name("attn_q_inp_norm.weight")), vram_nonexp);
+            L.attn_norm[1] = upload_f32_any(gm.req(name("attn_k_inp_norm.weight")), vram_nonexp);
+            L.attn_norm[2] = upload_f32_any(gm.req(name("attn_v_inp_norm.weight")), vram_nonexp);
         } else {
-            float* n = (float*)gpu_upload(gm.req(name("attn_norm.weight")).data, H * 4, vram_nonexp);
+            float* n = upload_f32_any(gm.req(name("attn_norm.weight")), vram_nonexp);
             L.attn_norm[0] = L.attn_norm[1] = L.attn_norm[2] = n;
         }
-        L.attn_post_conv = (float*)gpu_upload(gm.req(name("attn_post_conv.weight")).data, H * 4 * 4, vram_nonexp);
-        L.ffn_post_conv = (float*)gpu_upload(gm.req(name("ffn_post_conv.weight")).data, H * 4 * 4, vram_nonexp);
-        L.ffn_norm = (float*)gpu_upload(gm.req(name("ffn_norm.weight")).data, H * 4, vram_nonexp);
-        if (l > 0) L.attn_res_q = (float*)gpu_upload(gm.req(name("attn_res_query.weight")).data, gm.req(name("attn_res_query.weight")).nbytes, vram_nonexp);
-        L.ffn_res_q = (float*)gpu_upload(gm.req(name("ffn_res_query.weight")).data, H * 4, vram_nonexp);
+        L.attn_post_conv = upload_f32_any(gm.req(name("attn_post_conv.weight")), vram_nonexp);
+        L.ffn_post_conv = upload_f32_any(gm.req(name("ffn_post_conv.weight")), vram_nonexp);
+        L.ffn_norm = upload_f32_any(gm.req(name("ffn_norm.weight")), vram_nonexp);
+        if (l > 0) L.attn_res_q = upload_f32_any(gm.req(name("attn_res_query.weight")), vram_nonexp);
+        L.ffn_res_q = upload_f32_any(gm.req(name("ffn_res_query.weight")), vram_nonexp);
+
+        if (L.is_core) {
+            L.loop_msg_q = upload_f32_any(gm.req(name("loop_msg_query.weight")), vram_nonexp);
+            for (int c = 0; c < 4; ++c) {
+                std::string pfx = std::string("loop_") + ctrl_names[c] + "_ctrl_";
+                L.ctrl[c].down = upload_mat(gm.req(name(pfx + "down.weight")), vram_nonexp);
+                L.ctrl[c].forget = upload_mat(gm.req(name(pfx + "forget.weight")), vram_nonexp);
+                L.ctrl[c].gain = upload_mat(gm.req(name(pfx + "gain.weight")), vram_nonexp);
+            }
+        }
+
         auto& rt = gm.req(name("ffn_gate_inp.weight"));
         auto& bt = gm.req(name("exp_probs_b.bias"));
         L.n_kept = (int)rt.ne[1];
-        L.router_w = (float*)gpu_upload(rt.data, rt.nbytes, vram_nonexp);
-        L.router_b = (float*)gpu_upload(bt.data, bt.nbytes, vram_nonexp);
+        max_n_kept = std::max(max_n_kept, L.n_kept);
+        L.router_w = upload_f32_any(rt, vram_nonexp);
+        L.router_b = upload_f32_any(bt, vram_nonexp);
 
-        // KV cache & conv states
-        int kv_len = L.global ? max_ctx : std::min(max_ctx, WIN);
-        size_t kv_bytes = (size_t)kv_len * NKV * HD * sizeof(half);
-        CUDA_CHECK(cudaMalloc(&L.kc, kv_bytes)); CUDA_CHECK(cudaMemset(L.kc, 0, kv_bytes));
-        CUDA_CHECK(cudaMalloc(&L.vc, kv_bytes)); CUDA_CHECK(cudaMemset(L.vc, 0, kv_bytes));
-        vram_kv += kv_bytes * 2;
-        CUDA_CHECK(cudaMalloc(&L.st_k, NKV * HD * 3 * 4)); CUDA_CHECK(cudaMemset(L.st_k, 0, NKV * HD * 3 * 4));
-        CUDA_CHECK(cudaMalloc(&L.st_v, NKV * HD * 3 * 4)); CUDA_CHECK(cudaMemset(L.st_v, 0, NKV * HD * 3 * 4));
-        CUDA_CHECK(cudaMalloc(&L.st_attn, H * 3 * 4)); CUDA_CHECK(cudaMemset(L.st_attn, 0, H * 3 * 4));
-        CUDA_CHECK(cudaMalloc(&L.st_ffn, H * 3 * 4)); CUDA_CHECK(cudaMemset(L.st_ffn, 0, H * 3 * 4));
-        vram_kv += (NKV * HD * 2 + H * 2) * 3 * 4;
-
-        // Catalog TQ experts & upload tiny FP16 gains onto VRAM
-        std::vector<const half*> h_gg, h_gu, h_gd;
+        // Catalog TQ experts & upload tiny FP16 gains / optional .tq_col onto VRAM
+        std::vector<const half*> h_gg, h_gu, h_gd, h_cgu, h_cdn;
         std::vector<const float*> h_sff;
-        std::vector<int32_t> h_dff, h_kb;
+        std::vector<int32_t> h_dff, h_kb, h_kb_dn;
 
         for (int g = 0; g < 8; ++g) {
             std::string gs = sfx[g];
-            const auto* wg = gm.opt(name(("ffn_gate_exps" + gs + ".tq").c_str()));
+            const auto* wg = gm.opt(name("ffn_gate_exps" + gs + ".tq"));
             if (!wg) continue;
-            const auto& wu = gm.req(name(("ffn_up_exps" + gs + ".tq").c_str()));
-            const auto& wd = gm.req(name(("ffn_down_exps" + gs + ".tq").c_str()));
-            const auto& gg = gm.req(name(("ffn_gate_exps" + gs + ".tq_gain").c_str()));
-            const auto& gu = gm.req(name(("ffn_up_exps" + gs + ".tq_gain").c_str()));
-            const auto& gd = gm.req(name(("ffn_down_exps" + gs + ".tq_gain").c_str()));
+            const auto& wu = gm.req(name("ffn_up_exps" + gs + ".tq"));
+            const auto& wd = gm.req(name("ffn_down_exps" + gs + ".tq"));
+            const auto& gg = gm.req(name("ffn_gate_exps" + gs + ".tq_gain"));
+            const auto& gu = gm.req(name("ffn_up_exps" + gs + ".tq_gain"));
+            const auto& gd = gm.req(name("ffn_down_exps" + gs + ".tq_gain"));
+            const auto* cgu = gm.opt(name("ffn_gate_up_exps" + gs + ".tq_col"));
+            const auto* cdn = gm.opt(name("ffn_down_exps" + gs + ".tq_col"));
 
-            int tile_b = (int)(wg->ne[0] / (H / 16));
-            int kb = (tile_b == 34) ? 1 : 2;
             int d_ff = (int)(wg->ne[1] * 16);
+            int tile_b_gu = (int)(wg->ne[0] / (H / 16));
+            int tile_b_dn = (int)(wd.ne[0] / (d_ff / 16));
+            int kb = (tile_b_gu == 34) ? 1 : 2;
+            int kb_dn = (tile_b_dn == 34) ? 1 : 2;
             int n_exp = (int)wg->ne[2];
             size_t gu_b = wg->nbytes / n_exp;
             size_t dn_b = wd.nbytes / n_exp;
             L.max_d_ff = std::max(L.max_d_ff, d_ff);
+            global_max_dff = std::max(global_max_dff, d_ff);
 
             half* d_gg_blk = (half*)gpu_upload(gg.data, gg.nbytes, vram_nonexp);
             half* d_gu_blk = (half*)gpu_upload(gu.data, gu.nbytes, vram_nonexp);
             half* d_gd_blk = (half*)gpu_upload(gd.data, gd.nbytes, vram_nonexp);
+            half* d_cgu_blk = cgu ? (half*)gpu_upload(cgu->data, cgu->nbytes, vram_nonexp) : nullptr;
+            half* d_cdn_blk = cdn ? (half*)gpu_upload(cdn->data, cdn->nbytes, vram_nonexp) : nullptr;
+            if (d_cgu_blk || d_cdn_blk) { L.has_col = 1; any_has_col = true; }
             float* sff = d_signs.at(d_ff);
 
             for (int el = 0; el < n_exp; ++el) {
                 int e = (int)exp_meta[l].size();
                 ExpHostRecord rec;
-                rec.layer = l; rec.e = e; rec.d_ff = d_ff; rec.kb = kb;
+                rec.layer = l; rec.e = e; rec.d_ff = d_ff; rec.kb = kb; rec.kb_dn = kb_dn;
                 rec.gu_bytes = gu_b; rec.dn_bytes = dn_b; rec.total_bytes = gu_b * 2 + dn_b;
                 exp_meta[l].push_back(rec);
                 src_g[l].push_back(wg->data + (size_t)el * gu_b);
@@ -617,9 +791,12 @@ int main(int argc, char** argv) {
                 h_gg.push_back(d_gg_blk + (size_t)el * d_ff);
                 h_gu.push_back(d_gu_blk + (size_t)el * d_ff);
                 h_gd.push_back(d_gd_blk + (size_t)el * H);
+                h_cgu.push_back(d_cgu_blk ? (d_cgu_blk + (size_t)el * H) : nullptr);
+                h_cdn.push_back(d_cdn_blk ? (d_cdn_blk + (size_t)el * d_ff) : nullptr);
                 h_sff.push_back(sff);
                 h_dff.push_back(d_ff);
                 h_kb.push_back(kb);
+                h_kb_dn.push_back(kb_dn);
                 total_exp_bytes_all += rec.total_bytes;
                 total_experts++;
             }
@@ -628,8 +805,40 @@ int main(int argc, char** argv) {
         L.d_gain_up   = (const half**)gpu_upload(h_gu.data(), h_gu.size() * sizeof(half*), vram_nonexp);
         L.d_gain_down = (const half**)gpu_upload(h_gd.data(), h_gd.size() * sizeof(half*), vram_nonexp);
         L.d_sign_ff   = (const float**)gpu_upload(h_sff.data(), h_sff.size() * sizeof(float*), vram_nonexp);
-        L.d_d_ff      = (int32_t*)gpu_upload(h_dff.data(), h_dff.size() * sizeof(int32_t), vram_nonexp);
-        L.d_kb        = (int32_t*)gpu_upload(h_kb.data(), h_kb.size() * sizeof(int32_t), vram_nonexp);
+        if (L.has_col) {
+            L.d_col_gu = (const half**)gpu_upload(h_cgu.data(), h_cgu.size() * sizeof(half*), vram_nonexp);
+            L.d_col_dn = (const half**)gpu_upload(h_cdn.data(), h_cdn.size() * sizeof(half*), vram_nonexp);
+        }
+        L.d_d_ff  = (int32_t*)gpu_upload(h_dff.data(), h_dff.size() * sizeof(int32_t), vram_nonexp);
+        L.d_kb    = (int32_t*)gpu_upload(h_kb.data(), h_kb.size() * sizeof(int32_t), vram_nonexp);
+        L.d_kb_dn = (int32_t*)gpu_upload(h_kb_dn.data(), h_kb_dn.size() * sizeof(int32_t), vram_nonexp);
+    }
+
+    // Allocate per-visit KV caches & causal shortconv states (exact independent state per loop pass!)
+    std::vector<int> visit_layer;
+    visit_layer.reserve(n_visits);
+    if (is_loop) {
+        for (int l = 0; l < loop_start; ++l) visit_layer.push_back(l);
+        for (int p = 0; p < loop_passes; ++p)
+            for (int l = loop_start; l < loop_end; ++l) visit_layer.push_back(l);
+        for (int l = loop_end; l < NL; ++l) visit_layer.push_back(l);
+    } else {
+        for (int l = 0; l < NL; ++l) visit_layer.push_back(l);
+    }
+    std::vector<VisitState> visits(n_visits);
+    for (int v = 0; v < n_visits; ++v) {
+        auto& VS = visits[v];
+        const auto& L = layers[visit_layer[v]];
+        int kv_len = L.global ? max_ctx : std::min(max_ctx, WIN);
+        size_t kv_bytes = (size_t)kv_len * NKV * HD * sizeof(half);
+        CUDA_CHECK(cudaMalloc(&VS.kc, kv_bytes)); CUDA_CHECK(cudaMemset(VS.kc, 0, kv_bytes));
+        CUDA_CHECK(cudaMalloc(&VS.vc, kv_bytes)); CUDA_CHECK(cudaMemset(VS.vc, 0, kv_bytes));
+        vram_kv += kv_bytes * 2;
+        CUDA_CHECK(cudaMalloc(&VS.st_k, NKV * HD * 3 * 4)); CUDA_CHECK(cudaMemset(VS.st_k, 0, NKV * HD * 3 * 4));
+        CUDA_CHECK(cudaMalloc(&VS.st_v, NKV * HD * 3 * 4)); CUDA_CHECK(cudaMemset(VS.st_v, 0, NKV * HD * 3 * 4));
+        CUDA_CHECK(cudaMalloc(&VS.st_attn, H * 3 * 4)); CUDA_CHECK(cudaMemset(VS.st_attn, 0, H * 3 * 4));
+        CUDA_CHECK(cudaMalloc(&VS.st_ffn, H * 3 * 4)); CUDA_CHECK(cudaMemset(VS.st_ffn, 0, H * 3 * 4));
+        vram_kv += (size_t)(NKV * HD * 2 + H * 2) * 3 * 4;
     }
 
     // Phase 2: Strata ExpertCache Residency Planning (VRAM budget + STRP v1 profile + CLOCK pool!)
@@ -649,32 +858,27 @@ int main(int argc, char** argv) {
     StrpProfile prof;
     bool have_prof = !profile_path.empty() && prof.load(profile_path);
 
-    // Build priority order of all (layer, e) experts:
-    // Priority 1: hotter groups (higher e within each layer, since TQ packs g0=coldest -> g7=hottest)
-    // Priority 2: STRP v1 profile rank when available!
     struct Cand { int l, e; int tier; int prof_rank; };
-    std::vector<std::vector<int>> prof_r(NL, std::vector<int>(384, 999999));
+    std::vector<std::vector<int>> prof_r(NL, std::vector<int>(max_n_kept, 999999));
     if (have_prof) {
         for (size_t r = 0; r < prof.ranked.size(); ++r) {
             int l = prof.ranked[r].first, e = prof.ranked[r].second;
-            if (l < NL && e < 384) prof_r[l][e] = (int)r;
+            if (l < NL && e < max_n_kept) prof_r[l][e] = (int)r;
         }
     }
     std::vector<Cand> cands;
     cands.reserve(total_experts);
     for (int l = 0; l < NL; ++l) {
         for (int e = 0; e < (int)exp_meta[l].size(); ++e) {
-            // Tier by (kb, d_ff): k=2 > k=1, wider d_ff > narrower d_ff; within same group use STRP rank!
-            int tier = exp_meta[l][e].kb * 10000 + exp_meta[l][e].d_ff;
+            int tier = (exp_meta[l][e].kb + exp_meta[l][e].kb_dn) * 10000 + exp_meta[l][e].d_ff;
             cands.push_back({l, e, tier, prof_r[l][e]});
         }
     }
     std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        if (a.tier != b.tier) return a.tier > b.tier; // hotter tier first
+        if (a.tier != b.tier) return a.tier > b.tier;
         return a.prof_rank < b.prof_rank;
     });
 
-    // Reserve CLOCK pool VRAM if spilling
     size_t max_exp_bytes = 0;
     for (int l = 0; l < NL; ++l) for (auto& rec : exp_meta[l]) max_exp_bytes = std::max(max_exp_bytes, rec.total_bytes);
     bool will_spill = (budget_bytes < total_exp_bytes_all);
@@ -706,7 +910,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Allocate resident slab in VRAM + cold slab in mapped page-locked host RAM (zero-copy PCIe Gen5!)
     uint8_t* vram_slab = nullptr;
     if (used_exp_vram > 0) {
         CUDA_CHECK(cudaMalloc(&vram_slab, used_exp_vram));
@@ -767,8 +970,27 @@ int main(int argc, char** argv) {
         L.d_w_gate = (const uint8_t**)gpu_upload(ptr_g.data(), L.n_kept * sizeof(void*), vram_nonexp);
         L.d_w_up   = (const uint8_t**)gpu_upload(ptr_u.data(), L.n_kept * sizeof(void*), vram_nonexp);
         L.d_w_down = (const uint8_t**)gpu_upload(ptr_d.data(), L.n_kept * sizeof(void*), vram_nonexp);
-        L.tq_tab = {L.d_w_gate, L.d_w_up, L.d_w_down, L.d_gain_gate, L.d_gain_up, L.d_gain_down,
-                    L.d_sign_ff, L.d_d_ff, L.d_kb, d_sign_in, L.n_kept, H, L.max_d_ff, GATE_CAP, UP_CAP};
+        L.tq_tab = strata::ink2::TqExpertTable{
+            .w_gate = L.d_w_gate,
+            .w_up = L.d_w_up,
+            .w_down = L.d_w_down,
+            .gain_gate = L.d_gain_gate,
+            .gain_up = L.d_gain_up,
+            .gain_down = L.d_gain_down,
+            .sign_ff = L.d_sign_ff,
+            .col_gu = L.d_col_gu,
+            .col_dn = L.d_col_dn,
+            .d_ff = L.d_d_ff,
+            .kb = L.d_kb,
+            .kb_dn = L.d_kb_dn,
+            .sign_in = d_sign_in,
+            .n_kept = L.n_kept,
+            .H = H,
+            .max_d_ff = L.max_d_ff,
+            .has_col = L.has_col,
+            .gate_cap = GATE_CAP,
+            .up_cap = UP_CAP,
+        };
     }
     flush_stage();
     CUDA_CHECK(cudaFreeHost(stage_buf));
@@ -781,14 +1003,17 @@ int main(int argc, char** argv) {
            host_pinned / 1073741824.0, n_spilled);
     printf("[strata-ink2] Total VRAM = %.2f GiB\n", (vram_nonexp + vram_kv + vram_exp + vram_clock) / 1073741824.0); fflush(stdout);
 
-    // Scratch buffers (max_tok = 8 per chunk for strata Q6_K MMVQ)
+    // Scratch buffers
     const int MAX_CHUNK = 32;
-    const int MAX_DFF = 2304;
+    const int MAX_DFF = global_max_dff;
+    const int MAX_BLOCKS = (NL / BLOCK) + core_blocks + 4;
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
 
     int32_t *d_ids = nullptr, *d_pos = nullptr;
-    float *d_h = nullptr, *d_h_next = nullptr, *d_blocks = nullptr, *d_xin = nullptr;
+    float *d_h = nullptr, *d_h_next = nullptr, *d_blocks = nullptr, *d_xin = nullptr, *d_xin_raw = nullptr;
+    float *d_h0 = nullptr, *d_bank = nullptr, *d_bank_h = nullptr, *d_msg = nullptr;
+    float *d_cat_u = nullptr, *d_ctrl_g = nullptr, *d_ctrl_fg = nullptr, *d_ctrl_gn = nullptr;
     float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_r = nullptr, *d_gate = nullptr, *d_sink = nullptr;
     float *d_dyn_k = nullptr, *d_dyn_v = nullptr, *d_kc_t = nullptr, *d_vc_t = nullptr;
     float *d_att = nullptr, *d_o = nullptr, *d_partial = nullptr, *d_xm = nullptr, *d_moe = nullptr, *d_logits = nullptr;
@@ -798,49 +1023,89 @@ int main(int argc, char** argv) {
 
     CUDA_CHECK(cudaMalloc(&d_ids, MAX_CHUNK * 4));
     CUDA_CHECK(cudaMalloc(&d_pos, MAX_CHUNK * 4));
-    CUDA_CHECK(cudaMalloc(&d_h, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_h_next, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_blocks, 10 * MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_xin, 3 * MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_q, MAX_CHUNK * NH * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_k, MAX_CHUNK * NKV * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_v, MAX_CHUNK * NKV * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_r, MAX_CHUNK * NH * DREL * 4));
-    CUDA_CHECK(cudaMalloc(&d_gate, MAX_CHUNK * NH * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_sink, MAX_CHUNK * NH * 4));
-    CUDA_CHECK(cudaMalloc(&d_dyn_k, MAX_CHUNK * NKV * 4 * 4));
-    CUDA_CHECK(cudaMalloc(&d_dyn_v, MAX_CHUNK * NKV * 4 * 4));
-    CUDA_CHECK(cudaMalloc(&d_kc_t, MAX_CHUNK * NKV * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_vc_t, MAX_CHUNK * NKV * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_att, MAX_CHUNK * NH * HD * 4));
-    CUDA_CHECK(cudaMalloc(&d_o, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_partial, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_xm, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_moe, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_logits, VOCAB * 4));
-    CUDA_CHECK(cudaMalloc(&d_q8, strata::kernels::native_q8_1_bytes(NH * HD, 8)));
-    CUDA_CHECK(cudaMalloc(&d_pick, MAX_CHUNK * TOPK * 4));
-    CUDA_CHECK(cudaMalloc(&d_rw, MAX_CHUNK * TOPK * 4));
-    CUDA_CHECK(cudaMalloc(&d_xq, MAX_CHUNK * H * 4));
-    CUDA_CHECK(cudaMalloc(&d_xsc, MAX_CHUNK * (H / 16) * 4));
-    CUDA_CHECK(cudaMalloc(&d_xzs, MAX_CHUNK * (H / 16) * 4));
-    CUDA_CHECK(cudaMalloc(&d_act, MAX_CHUNK * TOPK * MAX_DFF * 4));
-    CUDA_CHECK(cudaMalloc(&d_aq, MAX_CHUNK * TOPK * MAX_DFF * 4));
-    CUDA_CHECK(cudaMalloc(&d_asc, MAX_CHUNK * TOPK * (MAX_DFF / 16) * 4));
-    CUDA_CHECK(cudaMalloc(&d_azs, MAX_CHUNK * TOPK * (MAX_DFF / 16) * 4));
-    CUDA_CHECK(cudaMalloc(&d_ypairs, MAX_CHUNK * TOPK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_h, (size_t)MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_h_next, (size_t)MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_blocks, (size_t)MAX_BLOCKS * MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_xin, (size_t)3 * MAX_CHUNK * H * 4));
+    if (is_loop) {
+        CUDA_CHECK(cudaMalloc(&d_xin_raw, (size_t)3 * MAX_CHUNK * H * 4));
+        CUDA_CHECK(cudaMalloc(&d_h0, (size_t)MAX_CHUNK * H * 4));
+        CUDA_CHECK(cudaMalloc(&d_bank, (size_t)std::max(1, bank_blocks) * MAX_CHUNK * H * 4));
+        CUDA_CHECK(cudaMalloc(&d_bank_h, (size_t)MAX_CHUNK * H * 4));
+        CUDA_CHECK(cudaMalloc(&d_msg, (size_t)4 * MAX_CHUNK * H * 4));
+        CUDA_CHECK(cudaMalloc(&d_cat_u, (size_t)MAX_CHUNK * (2 * H) * 4));
+        CUDA_CHECK(cudaMalloc(&d_ctrl_g, (size_t)MAX_CHUNK * gate_rank * 4));
+        CUDA_CHECK(cudaMalloc(&d_ctrl_fg, (size_t)MAX_CHUNK * H * 4));
+        CUDA_CHECK(cudaMalloc(&d_ctrl_gn, (size_t)MAX_CHUNK * H * 4));
+    }
+    CUDA_CHECK(cudaMalloc(&d_q, (size_t)MAX_CHUNK * NH * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_k, (size_t)MAX_CHUNK * NKV * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_v, (size_t)MAX_CHUNK * NKV * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_r, (size_t)MAX_CHUNK * NH * DREL * 4));
+    CUDA_CHECK(cudaMalloc(&d_gate, (size_t)MAX_CHUNK * NH * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_sink, (size_t)MAX_CHUNK * NH * 4));
+    CUDA_CHECK(cudaMalloc(&d_dyn_k, (size_t)MAX_CHUNK * NKV * 4 * 4));
+    CUDA_CHECK(cudaMalloc(&d_dyn_v, (size_t)MAX_CHUNK * NKV * 4 * 4));
+    CUDA_CHECK(cudaMalloc(&d_kc_t, (size_t)MAX_CHUNK * NKV * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_vc_t, (size_t)MAX_CHUNK * NKV * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_att, (size_t)MAX_CHUNK * NH * HD * 4));
+    CUDA_CHECK(cudaMalloc(&d_o, (size_t)MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_partial, (size_t)MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_xm, (size_t)MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_moe, (size_t)MAX_CHUNK * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_logits, (size_t)VOCAB * 4));
+    CUDA_CHECK(cudaMalloc(&d_q8, strata::kernels::native_q8_1_bytes(std::max(H, NH * HD), 8)));
+    CUDA_CHECK(cudaMalloc(&d_pick, (size_t)MAX_CHUNK * TOPK * 4));
+    CUDA_CHECK(cudaMalloc(&d_rw, (size_t)MAX_CHUNK * TOPK * 4));
+    const int xq_rows = MAX_CHUNK * (any_has_col ? TOPK : 1);
+    CUDA_CHECK(cudaMalloc(&d_xq, (size_t)xq_rows * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_xsc, (size_t)xq_rows * (H / 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_xzs, (size_t)xq_rows * (H / 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_act, (size_t)MAX_CHUNK * TOPK * MAX_DFF * 4));
+    CUDA_CHECK(cudaMalloc(&d_aq, (size_t)MAX_CHUNK * TOPK * MAX_DFF * 4));
+    CUDA_CHECK(cudaMalloc(&d_asc, (size_t)MAX_CHUNK * TOPK * (MAX_DFF / 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_azs, (size_t)MAX_CHUNK * TOPK * (MAX_DFF / 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_ypairs, (size_t)MAX_CHUNK * TOPK * H * 4));
 
-    // Telemetry + CLOCK eviction hand
     int clock_hand = 0;
     uint64_t stat_hits = 0, stat_misses = 0, stat_promotions = 0, stat_miss_bytes = 0;
     std::vector<int32_t> h_pick(MAX_CHUNK * TOPK);
     std::vector<float> h_logits(VOCAB);
 
-    auto mmvq_q6k = [&](const DevMat& m, const float* x, float* y, int nt) {
+    auto proj_single = [&](const DevMat& m, const float* x, float* y, int nt) {
+        if (is_dense_type(m.type)) {
+            strata::ink2::dense_gemv(m.type, m.ptr, x, y, m.n_in, m.n_out, nt, stream);
+            return;
+        }
         for (int off = 0; off < nt; off += 8) {
             int sub = std::min(8, nt - off);
             strata::kernels::native_quantize_q8_1(x + (size_t)off * m.n_in, d_q8, m.n_in, sub, stream);
             strata::kernels::native_mmvq(m.type, m.ptr, d_q8, y + (size_t)off * m.n_out, m.n_in, m.n_out, sub, stream);
+        }
+    };
+
+    // Project a group of matrices that share the exact same float input x (quantizing Q8_1 at most once per 8-token slice!)
+    auto proj_group = [&](const float* x, int nt, std::initializer_list<std::pair<const DevMat*, float*>> ops) {
+        bool need_q8 = false;
+        for (auto& op : ops) {
+            if (op.first->ptr && !is_dense_type(op.first->type)) { need_q8 = true; break; }
+        }
+        for (auto& op : ops) {
+            const DevMat& m = *op.first;
+            if (m.ptr && is_dense_type(m.type)) {
+                strata::ink2::dense_gemv(m.type, m.ptr, x, op.second, m.n_in, m.n_out, nt, stream);
+            }
+        }
+        if (!need_q8) return;
+        for (int off = 0; off < nt; off += 8) {
+            int sub = std::min(8, nt - off);
+            strata::kernels::native_quantize_q8_1(x + (size_t)off * H, d_q8, H, sub, stream);
+            for (auto& op : ops) {
+                const DevMat& m = *op.first;
+                if (m.ptr && !is_dense_type(m.type)) {
+                    strata::kernels::native_mmvq(m.type, m.ptr, d_q8, op.second + (size_t)off * m.n_out, m.n_in, m.n_out, sub, stream);
+                }
+            }
         }
     };
 
@@ -851,78 +1116,109 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMemcpyAsync(d_ids, ids.data(), nt * 4, cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(d_pos, pos.data(), nt * 4, cudaMemcpyHostToDevice, stream));
 
-        strata::ink2::embed_q6k_norm(tok_embd.ptr, embd_norm, d_ids, d_h, H, nt, EPS, stream);
+        strata::ink2::embed_any_norm(tok_embd.type, tok_embd.ptr, embd_norm, d_ids, d_h, H, nt, EPS, stream);
         int n_blocks = 0;
         const int blk_stride = nt * H;
 
-        for (int l = 0; l < NL; ++l) {
+        auto run_visit = [&](int l, int v, int pass_p) {
             auto& L = layers[l];
-            bool boundary = (l % BLOCK == 0);
+            auto& VS = visits[v];
+            const bool boundary = (l % BLOCK == 0);
+            const bool has_msg = (L.is_core && pass_p > 0);
+
             const float *xq = d_xin, *xk = d_xin, *xv = d_xin;
-            if (l == 0) {
-                // Layer 0: simple weighted RMS norm (use attn_res_norm with n_blocks=0, dummy query? No: just normalize h!)
-                // Wait: for l==0, attn_res has only 1 state -> softmax weight is 1.0 -> exact RMSNorm(h) * attn_norm!
-                strata::ink2::attn_res_norm(d_blocks, blk_stride, 0, d_h, out_res_q, L.attn_norm, 1, d_xin, H, nt, EPS, stream);
-            } else if (L.global) {
-                strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, L.attn_res_q, L.attn_norm, 3, d_xin, H, nt, EPS, stream);
+            bool separate_qkv = L.global || has_msg;
+
+            if (!has_msg) {
+                if (l == 0) {
+                    strata::ink2::attn_res_norm(d_blocks, blk_stride, 0, d_h, out_res_q, L.attn_norm, 1, d_xin, H, nt, EPS, stream);
+                } else if (L.global) {
+                    strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, L.attn_res_q, L.attn_norm, 3, d_xin, H, nt, EPS, stream);
+                    xq = d_xin;
+                    xk = d_xin + (size_t)nt * H;
+                    xv = d_xin + (size_t)2 * nt * H;
+                } else {
+                    strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, L.attn_res_q, L.attn_norm, 1, d_xin, H, nt, EPS, stream);
+                }
+            } else {
+                // Cross-pass messages [4, nt, H] from previous pass's bank & bank_out
+                strata::ink2::attn_res_norm(d_bank, blk_stride, bank_blocks, d_bank_h, L.loop_msg_q, nullptr, 4, d_msg, H, nt, EPS, stream);
+                if (l == 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_xin_raw, d_h, (size_t)nt * H * 4, cudaMemcpyDeviceToDevice, stream));
+                } else if (L.global) {
+                    strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, L.attn_res_q, nullptr, 3, d_xin_raw, H, nt, EPS, stream);
+                } else {
+                    strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, L.attn_res_q, nullptr, 1, d_xin_raw, H, nt, EPS, stream);
+                }
+                for (int c = 0; c < 3; ++c) {
+                    const float* cur_c = d_xin_raw + (size_t)(L.global ? c : 0) * nt * H;
+                    const float* msg_c = d_msg + (size_t)c * nt * H;
+                    float* out_c = d_xin + (size_t)c * nt * H;
+                    strata::ink2::loop_gate_norm(cur_c, msg_c,
+                                                 L.ctrl[c].down.type, L.ctrl[c].down.ptr,
+                                                 L.ctrl[c].forget.type, L.ctrl[c].forget.ptr,
+                                                 L.ctrl[c].gain.type, L.ctrl[c].gain.ptr,
+                                                 L.attn_norm[c],
+                                                 d_cat_u, d_ctrl_g, d_ctrl_fg, d_ctrl_gn,
+                                                 out_c, H, gate_rank, nt, EPS, stream);
+                }
                 xq = d_xin;
                 xk = d_xin + (size_t)nt * H;
                 xv = d_xin + (size_t)2 * nt * H;
-            } else {
-                strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, L.attn_res_q, L.attn_norm, 1, d_xin, H, nt, EPS, stream);
             }
 
-            // Quantize xq ONCE per 8-token sub-slice and share Q8_1 across wq, wr, wgate, wsink (and wk, wv on local layers!)
-            for (int off = 0; off < nt; off += 8) {
-                int sub = std::min(8, nt - off);
-                strata::kernels::native_quantize_q8_1(xq + (size_t)off * H, d_q8, H, sub, stream);
-                strata::kernels::native_mmvq(L.wq.type, L.wq.ptr, d_q8, d_q + (size_t)off * L.wq.n_out, H, L.wq.n_out, sub, stream);
-                strata::kernels::native_mmvq(L.wr.type, L.wr.ptr, d_q8, d_r + (size_t)off * L.wr.n_out, H, L.wr.n_out, sub, stream);
-                strata::kernels::native_mmvq(L.wgate.type, L.wgate.ptr, d_q8, d_gate + (size_t)off * L.wgate.n_out, H, L.wgate.n_out, sub, stream);
-                strata::kernels::native_mmvq(L.wsink.type, L.wsink.ptr, d_q8, d_sink + (size_t)off * L.wsink.n_out, H, L.wsink.n_out, sub, stream);
-                if (!L.global) {
-                    strata::kernels::native_mmvq(L.wk.type, L.wk.ptr, d_q8, d_k + (size_t)off * L.wk.n_out, H, L.wk.n_out, sub, stream);
-                    strata::kernels::native_mmvq(L.wv.type, L.wv.ptr, d_q8, d_v + (size_t)off * L.wv.n_out, H, L.wv.n_out, sub, stream);
+            if (!separate_qkv) {
+                proj_group(xq, nt, {{&L.wq, d_q}, {&L.wr, d_r}, {&L.wgate, d_gate}, {&L.wsink, d_sink}, {&L.wk, d_k}, {&L.wv, d_v}});
+            } else {
+                proj_group(xq, nt, {{&L.wq, d_q}, {&L.wr, d_r}, {&L.wgate, d_gate}, {&L.wsink, d_sink}});
+                if (L.global) {
+                    proj_group(xk, nt, {{&L.wk, d_k}, {&L.k_conv_proj, d_dyn_k}});
+                    proj_group(xv, nt, {{&L.wv, d_v}, {&L.v_conv_proj, d_dyn_v}});
                 } else {
-                    strata::kernels::native_quantize_q8_1(xk + (size_t)off * H, d_q8, H, sub, stream);
-                    strata::kernels::native_mmvq(L.wk.type, L.wk.ptr, d_q8, d_k + (size_t)off * L.wk.n_out, H, L.wk.n_out, sub, stream);
-                    strata::kernels::native_mmvq(L.k_conv_proj.type, L.k_conv_proj.ptr, d_q8, d_dyn_k + (size_t)off * L.k_conv_proj.n_out, H, L.k_conv_proj.n_out, sub, stream);
-                    strata::kernels::native_quantize_q8_1(xv + (size_t)off * H, d_q8, H, sub, stream);
-                    strata::kernels::native_mmvq(L.wv.type, L.wv.ptr, d_q8, d_v + (size_t)off * L.wv.n_out, H, L.wv.n_out, sub, stream);
-                    strata::kernels::native_mmvq(L.v_conv_proj.type, L.v_conv_proj.ptr, d_q8, d_dyn_v + (size_t)off * L.v_conv_proj.n_out, H, L.v_conv_proj.n_out, sub, stream);
+                    proj_single(L.wk, xk, d_k, nt);
+                    proj_single(L.wv, xv, d_v, nt);
                 }
             }
+
             if (L.global) {
-                strata::ink2::conv_causal(d_k, L.st_k, L.k_conv, d_dyn_k, NKV, d_kc_t, nullptr, NKV * HD, nt, 1.0f / 3.0f, stream);
-                strata::ink2::conv_causal(d_v, L.st_v, L.v_conv, d_dyn_v, NKV, d_vc_t, nullptr, NKV * HD, nt, 1.0f / 3.0f, stream);
+                strata::ink2::conv_causal(d_k, VS.st_k, L.k_conv, d_dyn_k, NKV, d_kc_t, nullptr, NKV * HD, nt, 1.0f / 3.0f, stream);
+                strata::ink2::conv_causal(d_v, VS.st_v, L.v_conv, d_dyn_v, NKV, d_vc_t, nullptr, NKV * HD, nt, 1.0f / 3.0f, stream);
             } else {
-                strata::ink2::conv_causal(d_k, L.st_k, L.k_conv, nullptr, NKV, d_kc_t, nullptr, NKV * HD, nt, 1.0f / sqrtf(5.0f), stream);
-                strata::ink2::conv_causal(d_v, L.st_v, L.v_conv, nullptr, NKV, d_vc_t, nullptr, NKV * HD, nt, 1.0f / sqrtf(5.0f), stream);
+                strata::ink2::conv_causal(d_k, VS.st_k, L.k_conv, nullptr, NKV, d_kc_t, nullptr, NKV * HD, nt, 1.0f / sqrtf(5.0f), stream);
+                strata::ink2::conv_causal(d_v, VS.st_v, L.v_conv, nullptr, NKV, d_vc_t, nullptr, NKV * HD, nt, 1.0f / sqrtf(5.0f), stream);
             }
 
             int kv_len = L.global ? max_ctx : std::min(max_ctx, WIN);
             strata::ink2::head_clip_rms_kv(d_q, d_kc_t, d_vc_t, d_r, L.q_clip, L.r_clip,
                                            QK_CLIP, REL_CLIP, L.global ? ALPHA : 0.0f, FLOOR_POS, EPS,
-                                           d_pos, L.kc, L.vc, kv_len, NH, NKV, HD, DREL, nt, stream);
-            strata::ink2::attention_gated(d_q, d_r, d_sink, L.kc, L.vc, L.rel_bias, d_pos, kv_len,
+                                           d_pos, VS.kc, VS.vc, kv_len, NH, NKV, HD, DREL, nt, stream);
+            strata::ink2::attention_gated(d_q, d_r, d_sink, VS.kc, VS.vc, L.rel_bias, d_pos, kv_len,
                                           NH, NKV, HD, DREL, EXTENT, L.global ? 0 : WIN, d_gate, d_att, nt, stream);
-            mmvq_q6k(L.wo, d_att, d_o, nt);
+            proj_single(L.wo, d_att, d_o, nt);
 
-            // Block boundary: push d_h as completed block, start fresh partial = conv(o); else partial = d_h + conv(o)
             if (boundary) {
                 CUDA_CHECK(cudaMemcpyAsync(d_blocks + (size_t)n_blocks * blk_stride, d_h, (size_t)nt * H * 4, cudaMemcpyDeviceToDevice, stream));
                 n_blocks++;
-                strata::ink2::conv_causal(d_o, L.st_attn, L.attn_post_conv, nullptr, 1, d_partial, nullptr, H, nt, 1.0f / sqrtf(5.0f), stream);
+                strata::ink2::conv_causal(d_o, VS.st_attn, L.attn_post_conv, nullptr, 1, d_partial, nullptr, H, nt, 1.0f / sqrtf(5.0f), stream);
             } else {
-                strata::ink2::conv_causal(d_o, L.st_attn, L.attn_post_conv, nullptr, 1, d_partial, d_h, H, nt, 1.0f / sqrtf(5.0f), stream);
+                strata::ink2::conv_causal(d_o, VS.st_attn, L.attn_post_conv, nullptr, 1, d_partial, d_h, H, nt, 1.0f / sqrtf(5.0f), stream);
             }
 
-            // MLP residual mix + norm + router
-            const float* mnorm[1] = {L.ffn_norm};
-            strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_partial, L.ffn_res_q, mnorm, 1, d_xm, H, nt, EPS, stream);
+            if (!has_msg) {
+                const float* mnorm[1] = {L.ffn_norm};
+                strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_partial, L.ffn_res_q, mnorm, 1, d_xm, H, nt, EPS, stream);
+            } else {
+                strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_partial, L.ffn_res_q, nullptr, 1, d_xin_raw, H, nt, EPS, stream);
+                strata::ink2::loop_gate_norm(d_xin_raw, d_msg + (size_t)3 * nt * H,
+                                             L.ctrl[3].down.type, L.ctrl[3].down.ptr,
+                                             L.ctrl[3].forget.type, L.ctrl[3].forget.ptr,
+                                             L.ctrl[3].gain.type, L.ctrl[3].gain.ptr,
+                                             L.ffn_norm,
+                                             d_cat_u, d_ctrl_g, d_ctrl_fg, d_ctrl_gn,
+                                             d_xm, H, gate_rank, nt, EPS, stream);
+            }
             strata::ink2::router_topk(d_xm, L.router_w, L.router_b, d_pick, d_rw, L.n_kept, H, TOPK, ROUTE_SCALE, nt, stream);
 
-            // Optional cache telemetry + dynamic CLOCK promotion
             if (track_cache && !clock_pool.empty()) {
                 CUDA_CHECK(cudaMemcpyAsync(h_pick.data(), d_pick, nt * TOPK * 4, cudaMemcpyDeviceToHost, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -935,7 +1231,6 @@ int main(int argc, char** argv) {
                     } else {
                         stat_misses++;
                         stat_miss_bytes += rec.total_bytes;
-                        // Dynamic CLOCK promotion into VRAM slot!
                         if (!clock_pool.empty()) {
                             while (clock_pool[clock_hand].ref_bit) {
                                 clock_pool[clock_hand].ref_bit = false;
@@ -943,7 +1238,6 @@ int main(int argc, char** argv) {
                             }
                             auto& sl = clock_pool[clock_hand];
                             if (sl.layer >= 0) {
-                                // Evict old occupant back to mapped pinned host pointer
                                 auto& old = exp_meta[sl.layer][sl.e];
                                 old.clock_slot = -1;
                                 uint8_t* hd_base = nullptr;
@@ -956,7 +1250,6 @@ int main(int argc, char** argv) {
                                 CUDA_CHECK(cudaMemcpyAsync(OL.d_w_up   + sl.e, &old.d_up,   sizeof(void*), cudaMemcpyHostToDevice, stream));
                                 CUDA_CHECK(cudaMemcpyAsync(OL.d_w_down + sl.e, &old.d_down, sizeof(void*), cudaMemcpyHostToDevice, stream));
                             }
-                            // Promote new expert from pinned host RAM into VRAM slot via async DMA!
                             CUDA_CHECK(cudaMemcpyAsync(sl.d_buf, rec.h_gate, rec.total_bytes, cudaMemcpyHostToDevice, stream));
                             sl.layer = l; sl.e = e; sl.ref_bit = true;
                             rec.clock_slot = clock_hand;
@@ -975,17 +1268,42 @@ int main(int argc, char** argv) {
 
             strata::ink2::tq_moe_cached(L.tq_tab, d_xm, d_pick, d_rw, d_xq, d_xsc, d_xzs,
                                         d_act, d_aq, d_asc, d_azs, d_ypairs, d_moe, nt, TOPK, stream);
-            strata::ink2::conv_causal(d_moe, L.st_ffn, L.ffn_post_conv, nullptr, 1, d_h_next, d_partial, H, nt, 1.0f / sqrtf(5.0f), stream);
+            strata::ink2::conv_causal(d_moe, VS.st_ffn, L.ffn_post_conv, nullptr, 1, d_h_next, d_partial, H, nt, 1.0f / sqrtf(5.0f), stream);
             std::swap(d_h, d_h_next);
+        };
+
+        if (!is_loop) {
+            for (int l = 0; l < NL; ++l) run_visit(l, l, 0);
+        } else {
+            int v = 0;
+            for (int l = 0; l < loop_start; ++l) run_visit(l, v++, 0);
+            const int n0 = n_blocks;
+            CUDA_CHECK(cudaMemcpyAsync(d_h0, d_h, (size_t)nt * H * 4, cudaMemcpyDeviceToDevice, stream));
+            for (int p = 0; p < loop_passes; ++p) {
+                if (p > 0) {
+                    if (bank_blocks > 0) {
+                        CUDA_CHECK(cudaMemcpyAsync(d_bank, d_blocks + (size_t)(n0 + 1) * blk_stride,
+                                                   (size_t)bank_blocks * blk_stride * 4, cudaMemcpyDeviceToDevice, stream));
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(d_bank_h, d_h, (size_t)nt * H * 4, cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(d_h, d_h0, (size_t)nt * H * 4, cudaMemcpyDeviceToDevice, stream));
+                    n_blocks = n0;
+                }
+                for (int l = loop_start; l < loop_end; ++l) run_visit(l, v++, p);
+            }
+            for (int l = loop_end; l < NL; ++l) run_visit(l, v++, 0);
         }
 
         if (!want_logits) return 0;
         const float* onorm[1] = {out_norm};
         strata::ink2::attn_res_norm(d_blocks, blk_stride, n_blocks, d_h, out_res_q, onorm, 1, d_xm, H, nt, EPS, stream);
-        // Compute logits for last token of chunk
         const float* x_last = d_xm + (size_t)(nt - 1) * H;
-        strata::kernels::native_quantize_q8_1(x_last, d_q8, H, 1, stream);
-        strata::kernels::native_mmvq(out_head.type, out_head.ptr, d_q8, d_logits, H, VOCAB, 1, stream);
+        if (is_dense_type(out_head.type)) {
+            strata::ink2::dense_gemv(out_head.type, out_head.ptr, x_last, d_logits, H, VOCAB, 1, stream);
+        } else {
+            strata::kernels::native_quantize_q8_1(x_last, d_q8, H, 1, stream);
+            strata::kernels::native_mmvq(out_head.type, out_head.ptr, d_q8, d_logits, H, VOCAB, 1, stream);
+        }
         strata::ink2::softcap_f32(d_logits, VOCAB, LOGIT_CAP, stream);
         CUDA_CHECK(cudaMemcpyAsync(h_logits.data(), d_logits, VOCAB * 4, cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -1038,7 +1356,6 @@ int main(int argc, char** argv) {
         return sample_logits(h_logits, temp, top_p, rng);
     };
 
-    // Decode with Inkling-2 DRY + paraphrasing loop guard + auto answer-reserve
     stat_hits = stat_misses = stat_promotions = stat_miss_bytes = 0;
     auto t_tg0 = std::chrono::steady_clock::now();
     std::vector<int32_t> gen_ids;
