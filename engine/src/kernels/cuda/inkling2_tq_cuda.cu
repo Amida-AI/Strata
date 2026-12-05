@@ -622,6 +622,10 @@ __global__ void __launch_bounds__(32) k_tq_rot_act_q8(const float* __restrict__ 
     tq_q16_write(a1, lane, aq, asc, azs, off + b * 64 + 32, sc_base, 1);
 }
 
+static __device__ __forceinline__ constexpr int tq_tb(int kb) {
+    return (kb == 1) ? 34 : (kb == 15) ? 50 : 66;
+}
+
 static __device__ __forceinline__ void tq1_st(const uint32_t* tw, bool odd, uint32_t (&ST)[9]) {
     uint32_t s0, SB[8];
     if (odd) { s0 = tw[0] >> 16; for (int k = 0; k < 8; ++k) SB[k] = tw[k + 1]; }
@@ -638,11 +642,27 @@ static __device__ __forceinline__ uint32_t tq1_state(const uint32_t (&ST)[9], in
     return (uint32_t)(ch >> (b & 31)) & 0x3fffu;
 }
 
+static __device__ __forceinline__ void tq15_st(const uint32_t* tw, bool odd, uint32_t (&ST)[13]) {
+    uint32_t s0, SB[12];
+    if (odd) { s0 = tw[0] >> 16; for (int k = 0; k < 12; ++k) SB[k] = tw[k + 1]; }
+    else { s0 = tw[0] & 0xffffu; for (int k = 0; k < 12; ++k) SB[k] = __funnelshift_r(tw[k], tw[k + 1], 16); }
+    s0 &= 0x3fffu;
+    ST[0] = s0 | (SB[0] << 14);
+    for (int w = 1; w < 12; ++w) ST[w] = (SB[w - 1] >> 18) | (SB[w] << 14);
+    ST[12] = SB[11] >> 18;
+}
+
+static __device__ __forceinline__ uint64_t tq15_row_ch(const uint32_t (&ST)[13], int r) {
+    const int w = (3 * r) >> 2;
+    const uint64_t ch = (uint64_t)ST[w] | ((uint64_t)ST[w + 1] << 32);
+    return ch >> ((24 * r) & 31);
+}
+
 static __device__ __forceinline__ void tq_strip_q8(const uint8_t* Ws, const int32_t* xq_row,
                                                    const float* xsc_row, const int32_t* xzs_row,
                                                    uint32_t* sm_warp, int jb, int je, int kb, int lane,
                                                    float (&acc)[16]) {
-    const int TB = (kb == 1) ? 34 : 66;
+    const int TB = tq_tb(kb);
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     for (int j0 = jb; j0 < je; j0 += 32) {
         const int nt = min(32, je - j0);
@@ -672,6 +692,15 @@ static __device__ __forceinline__ void tq_strip_q8(const uint8_t* Ws, const int3
                 for (int r = 0; r < 16; ++r) {
                     int ia = 0;
                     for (int c = 0; c < 16; ++c) ia = tq_dp4a_us(tq1_state(ST, r, c) * 34038481u + 76625530u, xq[c], ia);
+                    acc[r] = fmaf(sc, (float)(ia - z5), acc[r]);
+                }
+            } else if (kb == 15) {
+                uint32_t ST[13];
+                tq15_st(tw, (off & 2) != 0, ST);
+                for (int r = 0; r < 16; ++r) {
+                    const uint64_t ch = tq15_row_ch(ST, r);
+                    int ia = 0;
+                    for (int c = 0; c < 16; ++c) ia = tq_dp4a_us(((uint32_t)(ch >> ((3 * c) >> 1)) & 0x3fffu) * 34038481u + 76625530u, xq[c], ia);
                     acc[r] = fmaf(sc, (float)(ia - z5), acc[r]);
                 }
             } else {
@@ -713,7 +742,7 @@ __global__ void __launch_bounds__(128) k_tq_gu_cached(const TqExpertTable tab, c
     if (strip * 16 >= d_ff) return;
 
     const int kb = tab.kb[e];
-    const int TB = (kb == 1) ? 34 : 66;
+    const int TB = tq_tb(kb);
     const int nc = tab.H >> 4;
     const int L = (((nc + KS - 1) / KS) + 3) & ~3;
     const int jb = min(nc, part * L), je = min(nc, jb + L);
@@ -751,7 +780,7 @@ __global__ void __launch_bounds__(128) k_tq_down_cached(const TqExpertTable tab,
     const int p = blockIdx.y, e = pick[p];
     if (strip * 16 >= tab.H) return;
 
-    const int d_ff = tab.d_ff[e], kb = tab.kb_dn ? tab.kb_dn[e] : tab.kb[e], TB = (kb == 1) ? 34 : 66;
+    const int d_ff = tab.d_ff[e], kb = tab.kb_dn ? tab.kb_dn[e] : tab.kb[e], TB = tq_tb(kb);
     const int nc = d_ff >> 4;
     const int L = (((nc + KS - 1) / KS) + 3) & ~3;
     const int jb = min(nc, part * L), je = min(nc, jb + L);
@@ -848,7 +877,7 @@ __global__ void __launch_bounds__(128) k_tq_gu_grouped(const TqExpertTable tab,
     const bool valid_row = (row < d_ff);
 
     const int kb = tab.kb[e];
-    const int TB = (kb == 1) ? 34 : 66;
+    const int TB = tq_tb(kb);
     const int nc = tab.H >> 4;
 
     __shared__ uint8_t sm_g[8][68];
@@ -900,6 +929,22 @@ __global__ void __launch_bounds__(128) k_tq_gu_grouped(const TqExpertTable tab,
                 for (int c = 0; c < 16; ++c) {
                     const uint32_t wg = tq1_state(STg, r, c) * 34038481u + 76625530u;
                     const uint32_t wu = tq1_state(STu, r, c) * 34038481u + 76625530u;
+                    for (int m = 0; m < cnt; ++m) {
+                        const int32_t xv = sm_x[m][c];
+                        ig[m] = tq_dp4a_us(wg, xv, ig[m]);
+                        iu[m] = tq_dp4a_us(wu, xv, iu[m]);
+                    }
+                }
+            } else if (kb == 15) {
+                uint32_t STg[13], STu[13];
+                tq15_st(reinterpret_cast<const uint32_t*>(sm_g[sl]), false, STg);
+                tq15_st(reinterpret_cast<const uint32_t*>(sm_u[sl]), false, STu);
+                const uint64_t chg = tq15_row_ch(STg, r);
+                const uint64_t chu = tq15_row_ch(STu, r);
+                #pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    const uint32_t wg = ((uint32_t)(chg >> ((3 * c) >> 1)) & 0x3fffu) * 34038481u + 76625530u;
+                    const uint32_t wu = ((uint32_t)(chu >> ((3 * c) >> 1)) & 0x3fffu) * 34038481u + 76625530u;
                     for (int m = 0; m < cnt; ++m) {
                         const int32_t xv = sm_x[m][c];
                         ig[m] = tq_dp4a_us(wg, xv, ig[m]);
@@ -970,7 +1015,7 @@ __global__ void __launch_bounds__(128) k_tq_down_grouped(const TqExpertTable tab
 
     const int d_ff = tab.d_ff[e];
     const int kb = tab.kb_dn ? tab.kb_dn[e] : tab.kb[e];
-    const int TB = (kb == 1) ? 34 : 66;
+    const int TB = tq_tb(kb);
     const int nc = d_ff >> 4;
     const int max_nc = tab.max_d_ff >> 4;
 
@@ -1013,6 +1058,15 @@ __global__ void __launch_bounds__(128) k_tq_down_grouped(const TqExpertTable tab
                 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
                     const uint32_t wd = tq1_state(ST, r, c) * 34038481u + 76625530u;
+                    for (int m = 0; m < cnt; ++m) ia[m] = tq_dp4a_us(wd, sm_a[m][c], ia[m]);
+                }
+            } else if (kb == 15) {
+                uint32_t ST[13];
+                tq15_st(reinterpret_cast<const uint32_t*>(sm_d[sl]), false, ST);
+                const uint64_t ch = tq15_row_ch(ST, r);
+                #pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    const uint32_t wd = ((uint32_t)(ch >> ((3 * c) >> 1)) & 0x3fffu) * 34038481u + 76625530u;
                     for (int m = 0; m < cnt; ++m) ia[m] = tq_dp4a_us(wd, sm_a[m][c], ia[m]);
                 }
             } else {

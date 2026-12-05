@@ -17,8 +17,8 @@ struct TqExpertTable {
     const half* const*    col_gu;     // [n_kept] optional [H] F16 (nullptr when absent)
     const half* const*    col_dn;     // [n_kept] optional [d_ff] F16 (nullptr when absent)
     const int32_t*        d_ff;       // [n_kept]
-    const int32_t*        kb;         // [n_kept] gate/up k_bits (1 or 2)
-    const int32_t*        kb_dn;      // [n_kept] down k_bits (1 or 2; nullptr => same as kb)
+    const int32_t*        kb;         // [n_kept] gate/up k_bits (1 -> 34B, 15 -> 50B, 2 -> 66B)
+    const int32_t*        kb_dn;      // [n_kept] down k_bits (1, 15, or 2; nullptr => same as kb)
     const float*          sign_in;    // [H]
     int32_t               n_kept;
     int32_t               H;

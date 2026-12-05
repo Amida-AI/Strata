@@ -763,8 +763,8 @@ int main(int argc, char** argv) {
             int d_ff = (int)(wg->ne[1] * 16);
             int tile_b_gu = (int)(wg->ne[0] / (H / 16));
             int tile_b_dn = (int)(wd.ne[0] / (d_ff / 16));
-            int kb = (tile_b_gu == 34) ? 1 : 2;
-            int kb_dn = (tile_b_dn == 34) ? 1 : 2;
+            int kb = (tile_b_gu == 34) ? 1 : (tile_b_gu == 50) ? 15 : 2;
+            int kb_dn = (tile_b_dn == 34) ? 1 : (tile_b_dn == 50) ? 15 : 2;
             int n_exp = (int)wg->ne[2];
             size_t gu_b = wg->nbytes / n_exp;
             size_t dn_b = wd.nbytes / n_exp;
@@ -870,7 +870,8 @@ int main(int argc, char** argv) {
     cands.reserve(total_experts);
     for (int l = 0; l < NL; ++l) {
         for (int e = 0; e < (int)exp_meta[l].size(); ++e) {
-            int tier = (exp_meta[l][e].kb + exp_meta[l][e].kb_dn) * 10000 + exp_meta[l][e].d_ff;
+            auto tb_of = [](int kv) { return kv == 1 ? 34 : kv == 15 ? 50 : 66; };
+            int tier = (2 * tb_of(exp_meta[l][e].kb) + tb_of(exp_meta[l][e].kb_dn)) * 10000 + exp_meta[l][e].d_ff;
             cands.push_back({l, e, tier, prof_r[l][e]});
         }
     }
